@@ -226,11 +226,13 @@ function pickYear(m) {
   return y ? Number(y[0]) : null;
 }
 
-// Choose the best search hit for a title (+ optional year). Castle's own search
-// already ranks relevant hits, so this just picks the closest — token-based and
-// forgiving, so sequels, subtitles, a trailing year, filler words ("The",
-// "Movie", a language name) or minor spelling differences still match, instead
-// of only an exact string.
+// Choose the best search hit for a title (+ optional year + content type).
+// Castle's own search already ranks relevant hits, so this just picks the
+// closest — token-based and forgiving, so sequels, subtitles, a trailing year,
+// filler words ("The", "Movie", a language name) or minor spelling differences
+// still match, instead of only an exact string.
+// `type` ("movie"|"tv"|null) gates results by movieType so a TV series search
+// never picks up a movie with a similar name and vice versa.
 const MATCH_STOP = new Set(['the', 'a', 'an', 'of', 'and', 'part', 'movie', 'film', 'full', 'hd',
   'hindi', 'tamil', 'telugu', 'kannada', 'malayalam', 'bengali', 'season', 'vol', 'volume']);
 function matchNorm(s) {
@@ -240,12 +242,21 @@ function matchNorm(s) {
     .replace(/[^a-z0-9]+/g, ' ').trim();
 }
 const matchToks = (s) => matchNorm(s).split(' ').filter((w) => w && !MATCH_STOP.has(w));
-function bestMatch(hits, title, year) {
+// Castle's movieType: 1 = movie, 2 = tv/series. null/undefined means unknown.
+function typeMatches(h, type) {
+  if (!type || h.type == null) return true;   // unknown → allow (safe fallback)
+  const want = type === 'tv' ? 2 : 1;
+  return Number(h.type) === want;
+}
+function bestMatch(hits, title, year, type) {
   if (!hits.length) return null;
+  // Filter by content type first — never return a movie for a TV query or vice versa.
+  const typed = hits.filter((h) => typeMatches(h, type));
+  const pool = typed.length ? typed : hits;   // fall back to untyped only if nothing matches
   const t = matchNorm(title);
   const q = new Set(matchToks(title));
   let best = null, bestScore = -1;
-  for (const h of hits) {
+  for (const h of pool) {
     const ht = matchNorm(h.title);
     const hs = new Set(matchToks(h.title));
     let score;
@@ -391,7 +402,8 @@ function seasonMovieId(det, season) {
 // Returns { ok, title, movieId, languages, servers:[{label,url,kind:'hls'}] }.
 export const resolve = async (req, res) => {
   try {
-    const { title, year, movieId: mid, lang, season, episode } = req.query;
+    const { title, year, movieId: mid, lang, season, episode, type } = req.query;
+    const contentType = type === 'tv' ? 'tv' : type === 'movie' ? 'movie' : null;
     const seasonN = season != null && season !== '' ? Number(season) : null;
     const episodeN = episode != null && episode !== '' ? Number(episode) : null;
     let movieId = mid ? String(mid).replace(/[^0-9]/g, '') : '';
@@ -399,7 +411,7 @@ export const resolve = async (req, res) => {
     if (!movieId) {
       if (!title) return res.status(400).json({ error: 'title or movieId required' });
       const hits = await search(title);
-      const m = bestMatch(hits, title, year ? Number(year) : null);
+      const m = bestMatch(hits, title, year ? Number(year) : null, contentType);
       if (!m) return res.json({ ok: false, reason: 'no match', candidates: hits.slice(0, 5) });
       movieId = m.movieId;
     }

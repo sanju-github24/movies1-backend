@@ -127,7 +127,13 @@ async function findSubject(titles, year, type, lastYear = 0, tmdbId = '') {
     // Spacing differs between sites: TMDB's "The Rajasaab" is MoviBox's "The Raja Saab";
     // so do doubled letters ("TamilRockerz" / "Tamil Rockerz"), as AnchorMB's lookup allows.
     const tight = (n) => n.replace(/ /g, '').replace(/(.)\1+/g, '$1');
-    const named = (d.items || []).filter((x) => want.includes(bare(x)) || want.map(tight).includes(tight(bare(x))));
+    // Also enforce the content type: subjectType 1 = movie, 2 = tv. Never let a
+    // movie result satisfy a TV search or vice versa — a "brothers" movie should
+    // not match a "Brothers and Sisters" TV series lookup.
+    const named = (d.items || []).filter((x) => {
+      if (x.subjectType != null && Number(x.subjectType) !== subjectType) return false;
+      return want.includes(bare(x)) || want.map(tight).includes(tight(bare(x)));
+    });
     const hi = type === 'tv' ? Math.max(year, lastYear || 0) : year;
     const hit = named.find((x) => !year || (yearOf(x.releaseDate) >= year - 1 && yearOf(x.releaseDate) <= hi + 1));
     if (hit) return hit;
