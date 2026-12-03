@@ -91,10 +91,10 @@ async function ensureToken() {
 /* One language version's signed DASH folder: { base, q, expMs }, or null
    when the TV API has no DASH for it (some dubs are MP4 only). */
 const folders = new Map();   // "subjectId|se|ep" → { at, value }
-async function signedFolder(subjectId, se, ep) {
+async function signedFolder(subjectId, se, ep, forceRefresh = false) {
     const k = `${subjectId}|${se}|${ep}`;
     const hit = folders.get(k);
-    if (hit && (!hit.value || Date.now() < hit.value.expMs - 3600e3) && Date.now() - hit.at < 24 * 3600e3) return hit.value;
+    if (!forceRefresh && hit && (!hit.value || Date.now() < hit.value.expMs - 3600e3) && Date.now() - hit.at < 24 * 3600e3) return hit.value;
     await ensureToken();
     let d = await tv('/wefeed-tv-bff/subject/play-info/v2', { params: { subjectId, vipLevel: '2', ...(se ? { se, ep } : {}) } });
     if (d.code === 401 || /jwt|token/i.test(String(d.message || ''))) { tvToken = ''; await ensureToken(); d = await tv('/wefeed-tv-bff/subject/play-info/v2', { params: { subjectId, vipLevel: '2', ...(se ? { se, ep } : {}) } }); }
@@ -240,12 +240,16 @@ async function tmdbOriginal(type, tmdb) {
    resolved keys into MongoDB for instant recovery next time. */
 const ANCHOR_MB = process.env.ANCHOR_MB_LOOKUP || 'https://m3u8-player-orcin.vercel.app/api/movibox';
 const DUBS_TTL_MS = 48 * 3600_000;
-async function findVersions({ tmdb, title, year, type }) {
+async function findVersions({ tmdb, title, year, type, forceRefresh = false }) {
     const doc = await getMapping({ tmdbId: tmdb, title, year, type, provider: 'moviebox' });
     if (doc) {
-        if (doc.status === 'negative') return null;
+        if (!forceRefresh && doc.status === 'negative') return null;
+        if (doc.status === 'pinned') {
+            const mb = await moviboxDubs({ tmdb, title: doc.matchedTitle || title, year: doc.matchedYear || year, type, forceRefresh });
+            return mb && !mb.negative ? mb : null;
+        }
         const dubs = doc.keys?.dubs || [];
-        const freshDubs = dubs.length && doc.dubsCheckedAt && (Date.now() - new Date(doc.dubsCheckedAt).getTime() <= DUBS_TTL_MS);
+        const freshDubs = !forceRefresh && dubs.length && doc.dubsCheckedAt && (Date.now() - new Date(doc.dubsCheckedAt).getTime() <= DUBS_TTL_MS);
         if (freshDubs) {
             return {
                 title: doc.matchedTitle || title,
@@ -290,7 +294,7 @@ async function findVersions({ tmdb, title, year, type }) {
             }
         } catch { /* fall back */ }
     }
-    const mb = await moviboxDubs({ tmdb, title, year, type });
+    const mb = await moviboxDubs({ tmdb, title, year, type, forceRefresh });
     if (!mb || mb.negative) return null;
     return mb;
 }
@@ -298,6 +302,19 @@ async function findVersions({ tmdb, title, year, type }) {
 const streams = new Map();   // key → { at, expMs, members: [{ name, code, base, q, mpd }] }
 const titles = new Map();    // title key → { at, expMs, value }
 registerAnchorConfigCacheClearer(() => { titles.clear(); });
+export function clearMbHlsCaches({ tmdb = '', title = '', subjectIds = [] } = {}) {
+    const idSet = new Set((subjectIds || []).map(String).filter(Boolean));
+    for (const k of folders.keys()) {
+        const sid = k.split('|')[0];
+        if (!idSet.size || idSet.has(sid)) folders.delete(k);
+    }
+    const tLow = String(title || '').toLowerCase();
+    for (const k of titles.keys()) {
+        if ((!tmdb && !tLow) || (tmdb && k.startsWith(`${tmdb}|`)) || (tLow && k.startsWith(`${tLow}|`))) {
+            titles.delete(k);
+        }
+    }
+}
 const SAME_CUT = 1.5;        // seconds
 
 async function mapLimit(list, n, fn) {
@@ -309,14 +326,14 @@ async function mapLimit(list, n, fn) {
     return out;
 }
 
-async function buildTitle({ tmdb, title, year, type, se, ep, skipShort = false }) {
-    const [dubs, origName] = await Promise.all([findVersions({ tmdb, title, year, type }), tmdbOriginal(type, tmdb)]);
+async function buildTitle({ tmdb, title, year, type, se, ep, skipShort = false, forceRefresh = false }) {
+    const [dubs, origName] = await Promise.all([findVersions({ tmdb, title, year, type, forceRefresh }), tmdbOriginal(type, tmdb)]);
     if (!dubs) return { streams: [], mp4: [], cached: false };
     // A subtitled copy ("Arabic sub") has the original's audio: nothing to add.
     const versions = dubs.versions.filter((v) => !/\bsub\b/i.test(v.language));
     const mp4 = [];   // { name, code, resolution, url } — every version's, the player picks
     const read = await mapLimit(versions, 3, async (v) => {
-        const f = await signedFolder(v.subjectId, se, ep);
+        const f = await signedFolder(v.subjectId, se, ep, forceRefresh);
         if (!f) return null;
         for (const x of f.mp4 || []) {
             if (skipShort && (x.isNotice || (x.duration && x.duration < 30) || (x.size && x.size < 10 * 1024 * 1024))) continue;
@@ -364,16 +381,16 @@ async function buildTitle({ tmdb, title, year, type, se, ep, skipShort = false }
     };
 }
 
-export async function resolveMbHlsTitle({ tmdb = '', title = '', year = 0, type = 'movie', se = '', ep = '' }) {
+export async function resolveMbHlsTitle({ tmdb = '', title = '', year = 0, type = 'movie', se = '', ep = '', forceRefresh = false }) {
     const skipShort = await getMovieboxSkipShort();
     const k = `${tmdb || String(title).toLowerCase()}|${year || ''}|${type}|${se}|${ep}|skip=${skipShort ? 1 : 0}`;
     const hit = titles.get(k);
-    if (hit && Date.now() < hit.expMs - 3600e3 && Date.now() - hit.at < 12 * 3600e3
+    if (!forceRefresh && hit && Date.now() < hit.expMs - 3600e3 && Date.now() - hit.at < 12 * 3600e3
         && hit.value.streams.every((s) => streams.has(s.url.split('/')[3]))) {
         return hit.value;
     }
-    return singleFlight(`mbhls:${k}`, async () => {
-        const value = await buildTitle({ tmdb, title, year: Number(year) || 0, type, se, ep, skipShort });
+    return singleFlight(`mbhls:${k}:${forceRefresh ? 'f' : 'n'}`, async () => {
+        const value = await buildTitle({ tmdb, title, year: Number(year) || 0, type, se, ep, skipShort, forceRefresh });
         titles.set(k, { at: Date.now(), expMs: value.expMs || Date.now() + 3600e3, value });
         if (titles.size > 1000) titles.delete(titles.keys().next().value);
         return value;

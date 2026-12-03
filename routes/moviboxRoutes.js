@@ -174,6 +174,23 @@ async function streamsFor(dub, se, ep, skipShort = false) {
 
 const cache = new Map();   // key → { at, value }
 registerAnchorConfigCacheClearer(() => cache.clear());
+export function clearMoviboxCache() { cache.clear(); }
+
+export async function searchMovieboxCandidates(keyword, type = 'movie') {
+  const kw = String(keyword || '').trim();
+  if (!kw) return [];
+  await ensureGuest();
+  const subjectType = type === 'tv' ? 2 : 1;
+  const d = await mb('/subject/search', { method: 'POST', body: { keyword: kw, page: 1, perPage: 20, subjectType } });
+  return (d?.items || []).map((x) => ({
+    subjectId: String(x.subjectId || ''),
+    detailPath: String(x.detailPath || ''),
+    title: x.title || '',
+    year: yearOf(x.releaseDate) || null,
+    releaseDate: x.releaseDate || '',
+    type: Number(x.subjectType) === 2 ? 'tv' : 'movie',
+  })).filter((x) => x.subjectId && x.detailPath);
+}
 
 const DUBS_TTL_MS = 48 * 3600_000;
 const isDefinitiveMbMissing = (err) => {
@@ -248,43 +265,41 @@ async function resolveAndStoreMoviebox({ tmdb, title, year = 0, type = '' }) {
 export async function moviboxDubs({ tmdb, title, year = 0, type = '', forceRefresh = false }) {
   const kType = type === 'tv' ? 'tv' : 'movie';
   const lookupKey = makeLookupKey({ tmdbId: tmdb, title, year, type: kType });
+  const doc = await getMapping({ tmdbId: tmdb, title, year, type: kType, provider: 'moviebox' });
 
-  if (!forceRefresh) {
-    const doc = await getMapping({ tmdbId: tmdb, title, year, type: kType, provider: 'moviebox' });
-    if (doc) {
-      if (doc.status === 'negative') return { negative: true };
-      const keys = doc.keys || {};
-      if (keys.subjectId && keys.detailPath) {
-        const dubsStale = !keys.dubs?.length || !doc.dubsCheckedAt
-          || (Date.now() - new Date(doc.dubsCheckedAt).getTime() > DUBS_TTL_MS);
-        let versions = keys.dubs || [];
-        if (dubsStale) {
-          try {
-            versions = await singleFlight(`mb:dubs:${keys.subjectId}`, async () => {
-              const fresh = await fetchDetailDubs({ subjectId: keys.subjectId, detailPath: keys.detailPath });
-              await updateMappingKeys({ tmdbId: tmdb, title, year, type: kType, provider: 'moviebox', patchKeys: { dubs: fresh }, dubsChecked: true });
-              return fresh;
-            });
-          } catch {
-            if (!versions.length) versions = [{ subjectId: keys.subjectId, detailPath: keys.detailPath, language: 'Original', code: '', original: true }];
-          }
+  if (doc) {
+    if (!forceRefresh && doc.status === 'negative') return { negative: true };
+    const keys = doc.keys || {};
+    if (keys.subjectId && keys.detailPath && (!forceRefresh || doc.status === 'pinned')) {
+      const dubsStale = forceRefresh || !keys.dubs?.length || !doc.dubsCheckedAt
+        || (Date.now() - new Date(doc.dubsCheckedAt).getTime() > DUBS_TTL_MS);
+      let versions = keys.dubs || [];
+      if (dubsStale) {
+        try {
+          versions = await singleFlight(`mb:dubs:${keys.subjectId}:${forceRefresh ? 'f' : 'n'}`, async () => {
+            const fresh = await fetchDetailDubs({ subjectId: keys.subjectId, detailPath: keys.detailPath });
+            await updateMappingKeys({ tmdbId: tmdb, title, year, type: kType, provider: 'moviebox', patchKeys: { dubs: fresh }, dubsChecked: true });
+            return fresh;
+          });
+        } catch {
+          if (!versions.length) versions = [{ subjectId: keys.subjectId, detailPath: keys.detailPath, language: 'Original', code: '', original: true }];
         }
-        // Background stale-while-revalidate if mapping is older than 14 days
-        if (needsRevalidation(doc)) {
-          singleFlight(`mb:reval:${lookupKey}`, () => resolveAndStoreMoviebox({ tmdb, title: doc.matchedTitle || title, year: doc.matchedYear || year, type: kType }).catch(() => {}));
-        }
-        return {
-          title: doc.matchedTitle || title || '',
-          detailPath: keys.detailPath,
-          subjectId: keys.subjectId,
-          year: doc.matchedYear || year,
-          type: doc.type || kType,
-          versions,
-          cached: true,
-          pinned: doc.status === 'pinned',
-          lastSuccessAt: doc.lastSuccessAt || null,
-        };
       }
+      // Background stale-while-revalidate if mapping is older than 14 days
+      if (!forceRefresh && needsRevalidation(doc)) {
+        singleFlight(`mb:reval:${lookupKey}`, () => resolveAndStoreMoviebox({ tmdb, title: doc.matchedTitle || title, year: doc.matchedYear || year, type: kType }).catch(() => {}));
+      }
+      return {
+        title: doc.matchedTitle || title || '',
+        detailPath: keys.detailPath,
+        subjectId: keys.subjectId,
+        year: doc.matchedYear || year,
+        type: doc.type || kType,
+        versions,
+        cached: !forceRefresh,
+        pinned: doc.status === 'pinned',
+        lastSuccessAt: doc.lastSuccessAt || null,
+      };
     }
   }
 

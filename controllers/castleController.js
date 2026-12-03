@@ -283,8 +283,8 @@ function bestMatch(hits, title, year, type) {
 }
 
 // ---- 2. detail -> episodes / languages / resolutions -----------------------
-async function detail(movieId) {
-  const cached = getCachedStream(`castle:det:${movieId}`);
+async function detail(movieId, forceRefresh = false) {
+  const cached = !forceRefresh ? getCachedStream(`castle:det:${movieId}`) : null;
   if (cached) return cached;
   const resp = await callPool('get', '/film-api/v2.1.2/movie', {
     params: { movieId, clientType: CLIENT_TYPE, packageName: PKG },
@@ -461,30 +461,28 @@ export async function resolveCastle({
 
     if (!movieId) {
       if (!title && !tmdbId) throw new Error('title or movieId required');
-      if (!forceRefresh) {
-        mappingDoc = await getMapping({ tmdbId, title, year: yearNum || 0, type: kType, provider: 'castle' });
-        if (mappingDoc) {
-          if (mappingDoc.status === 'negative') {
-            return { ok: false, reason: 'cached negative', negative: true, servers: [] };
-          }
-          isPinned = mappingDoc.status === 'pinned';
-          const seasonHit = seasonN != null ? mappingDoc.keys?.seasonMovieIds?.[String(seasonN)] : '';
-          movieId = String(seasonHit || mappingDoc.keys?.movieId || '');
-          if (movieId) fromCache = true;
-          if (needsRevalidation(mappingDoc) && title) {
-            singleFlight(`castle:reval:${lookupKey}`, async () => {
-              const hits = await search(title).catch(() => []);
-              const m = bestMatch(hits, title, yearNum, contentType);
-              if (m?.movieId) {
-                await saveMapping({
-                  tmdbId: tmdbId || null, title, year: yearNum, type: kType, provider: 'castle',
-                  keys: { movieId: m.movieId, seasonMovieIds: mappingDoc.keys?.seasonMovieIds || {} },
-                  matchedTitle: m.title, matchedYear: m.year, matchScore: Math.min(1, (m.score || 85) / 100),
-                  source: 'search', status: 'ok',
-                });
-              }
-            });
-          }
+      mappingDoc = await getMapping({ tmdbId, title, year: yearNum || 0, type: kType, provider: 'castle' });
+      if (mappingDoc && (!forceRefresh || mappingDoc.status === 'pinned')) {
+        if (mappingDoc.status === 'negative') {
+          return { ok: false, reason: 'cached negative', negative: true, servers: [] };
+        }
+        isPinned = mappingDoc.status === 'pinned';
+        const seasonHit = !forceRefresh && seasonN != null ? mappingDoc.keys?.seasonMovieIds?.[String(seasonN)] : '';
+        movieId = String(seasonHit || mappingDoc.keys?.movieId || '');
+        if (movieId) fromCache = !forceRefresh;
+        if (!forceRefresh && needsRevalidation(mappingDoc) && title) {
+          singleFlight(`castle:reval:${lookupKey}`, async () => {
+            const hits = await search(title).catch(() => []);
+            const m = bestMatch(hits, title, yearNum, contentType);
+            if (m?.movieId) {
+              await saveMapping({
+                tmdbId: tmdbId || null, title, year: yearNum, type: kType, provider: 'castle',
+                keys: { movieId: m.movieId, seasonMovieIds: mappingDoc.keys?.seasonMovieIds || {} },
+                matchedTitle: m.title, matchedYear: m.year, matchScore: Math.min(1, (m.score || 85) / 100),
+                source: 'search', status: 'ok',
+              });
+            }
+          });
         }
       }
 
@@ -522,7 +520,7 @@ export async function resolveCastle({
 
     let det = null;
     try {
-      det = await detail(movieId);
+      det = await detail(movieId, forceRefresh);
       recordTransientSuccess('castle');
     } catch (err) {
       if (fromCache && !isPinned && err.definitive && title) {
@@ -545,7 +543,7 @@ export async function resolveCastle({
     if (seasonN != null) {
       const smid = seasonMovieId(det, seasonN);
       if (smid && smid !== movieId) {
-        const sdet = await detail(smid).catch(() => null);
+        const sdet = await detail(smid, forceRefresh).catch(() => null);
         if (sdet) {
           det = sdet;
           movieId = smid;
@@ -640,4 +638,16 @@ export const resolve = async (req, res) => {
   }
 };
 
-export default { resolve, resolveCastle, revalidateCastleDoc };
+export async function searchCastleCandidates(keyword) {
+  const kw = String(keyword || '').trim();
+  if (!kw) return [];
+  const hits = await search(kw);
+  return hits.map((h) => ({
+    movieId: h.movieId,
+    title: h.title,
+    year: h.year || null,
+    type: Number(h.type) === 2 ? 'tv' : Number(h.type) === 1 ? 'movie' : 'unknown',
+  }));
+}
+
+export default { resolve, resolveCastle, revalidateCastleDoc, searchCastleCandidates };

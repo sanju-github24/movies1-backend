@@ -1,13 +1,98 @@
 import express from 'express';
 import ProviderMapping from '../models/ProviderMapping.js';
 import { requireAdmin } from './serverOrderRoutes.js';
+import { TMDB_API_KEY } from './tmdbRoutes.js';
 import {
   saveMapping, reportMappingSuccess, reportMappingFailure,
-  invalidateMappingL1, clearCachedStreamsForPrefix,
+  invalidateMappingL1, clearCachedStreamsForPrefix, makeLookupKey,
 } from '../utils/providerCache.js';
-import { moviboxDubs, revalidateMovieboxDoc } from './moviboxRoutes.js';
-import { resolveMbHlsTitle } from './mbHlsRoutes.js';
-import { resolveCastle, revalidateCastleDoc } from '../controllers/castleController.js';
+import { clearMoviboxCache, searchMovieboxCandidates } from './moviboxRoutes.js';
+import { resolveMbHlsTitle, clearMbHlsCaches } from './mbHlsRoutes.js';
+import { resolveCastle, searchCastleCandidates } from '../controllers/castleController.js';
+
+async function tmdbMetaFor(tmdbId, type = 'movie') {
+  const clean = String(tmdbId || '').replace(/\D/g, '');
+  if (!clean || !TMDB_API_KEY) return { title: '', year: 0 };
+  try {
+    const r = await fetch(`https://api.themoviedb.org/3/${type === 'tv' ? 'tv' : 'movie'}/${clean}?api_key=${TMDB_API_KEY}`, {
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!r.ok) return { title: '', year: 0 };
+    const d = await r.json();
+    return {
+      title: d.title || d.name || '',
+      year: Number(String(d.release_date || d.first_air_date || '').slice(0, 4)) || 0,
+    };
+  } catch {
+    return { title: '', year: 0 };
+  }
+}
+
+async function refetchProvider({ doc = null, tmdbId = null, type = 'movie', title = '', year = 0, provider }) {
+  const kType = (doc?.type || type) === 'tv' ? 'tv' : 'movie';
+  const cleanTmdb = doc?.tmdbId || (Number(String(tmdbId || '').replace(/\D/g, '')) || null);
+  let useTitle = String(title || doc?.matchedTitle || '').trim();
+  let useYear = Number(year || doc?.matchedYear || 0);
+
+  if (!useTitle && cleanTmdb) {
+    const tm = await tmdbMetaFor(cleanTmdb, kType);
+    useTitle = tm.title;
+    if (!useYear) useYear = tm.year;
+  }
+
+  const lookupKey = doc?.lookupKey || makeLookupKey({ tmdbId: cleanTmdb, title: useTitle, year: useYear, type: kType });
+  invalidateMappingL1(lookupKey, provider);
+
+  if (provider === 'moviebox') {
+    const oldSubIds = [
+      doc?.keys?.subjectId,
+      ...(doc?.keys?.dubs || []).map((d) => d.subjectId),
+    ].filter(Boolean);
+    clearMoviboxCache();
+    clearMbHlsCaches({ tmdb: cleanTmdb ? String(cleanTmdb) : '', title: useTitle, subjectIds: oldSubIds });
+
+    const out = await resolveMbHlsTitle({
+      tmdb: cleanTmdb ? String(cleanTmdb) : '',
+      title: useTitle,
+      year: useYear,
+      type: kType,
+      se: kType === 'tv' ? '1' : '',
+      ep: kType === 'tv' ? '1' : '',
+      forceRefresh: true,
+    });
+    const updated = await ProviderMapping.findOne({ lookupKey, provider: 'moviebox' }).lean();
+    const langs = updated?.keys?.dubs?.length || 0;
+    const hlsCount = out?.streams?.length || 0;
+    const mp4Count = out?.mp4?.length || 0;
+    return {
+      item: updated,
+      summary: langs || hlsCount || mp4Count
+        ? `MoviBox refetched — ${langs} language(s), ${hlsCount} HLS, ${mp4Count} MP4`
+        : 'MoviBox refetched — no streams found upstream',
+    };
+  }
+
+  // Castle
+  clearCachedStreamsForPrefix('castle:');
+  const out = await resolveCastle({
+    tmdbId: cleanTmdb ? String(cleanTmdb) : '',
+    title: useTitle,
+    year: useYear || null,
+    type: kType,
+    season: kType === 'tv' ? 1 : null,
+    episode: kType === 'tv' ? 1 : null,
+    forceRefresh: true,
+  });
+  const updated = await ProviderMapping.findOne({ lookupKey, provider: 'castle' }).lean();
+  const streamCount = out?.servers?.length || 0;
+  const langCount = out?.languages?.length || 0;
+  return {
+    item: updated,
+    summary: streamCount
+      ? `Castle refetched — ${streamCount} stream(s), ${langCount} language(s)`
+      : `Castle refetched — ${out?.reason || 'no streams found upstream'}`,
+  };
+}
 
 // ── Public player routes (/api/anchor/...) ───────────────────────────────────
 export const anchorSignalRouter = express.Router();
@@ -90,6 +175,47 @@ adminRouter.get('/', requireAdmin, async (req, res) => {
   }
 });
 
+// Search MoviBox & Castle upstream candidates by title or TMDB ID so admin can inspect/copy/pin IDs
+adminRouter.get('/lookup', requireAdmin, async (req, res) => {
+  try {
+    const tmdbId = /^\d{1,9}$/.test(String(req.query.tmdbId || '')) ? String(req.query.tmdbId) : '';
+    const type = req.query.type === 'tv' ? 'tv' : 'movie';
+    const provider = ['moviebox', 'castle'].includes(req.query.provider) ? req.query.provider : 'all';
+    let q = String(req.query.q || '').trim();
+    let year = 0;
+
+    if (tmdbId) {
+      const tm = await tmdbMetaFor(tmdbId, type);
+      if (!q) q = tm.title;
+      year = tm.year;
+    }
+    if (!q) return res.status(400).json({ success: false, message: 'Provide a title query or valid TMDB ID' });
+
+    const [mbRes, castleRes] = await Promise.all([
+      (provider === 'all' || provider === 'moviebox')
+        ? searchMovieboxCandidates(q, type).then((items) => ({ items, error: '' })).catch((e) => ({ items: [], error: e.message }))
+        : Promise.resolve({ items: [], error: '' }),
+      (provider === 'all' || provider === 'castle')
+        ? searchCastleCandidates(q).then((items) => ({ items, error: '' })).catch((e) => ({ items: [], error: e.message }))
+        : Promise.resolve({ items: [], error: '' }),
+    ]);
+
+    res.json({
+      success: true,
+      query: q,
+      tmdbId: tmdbId ? Number(tmdbId) : null,
+      year: year || null,
+      type,
+      moviebox: mbRes.items,
+      movieboxError: mbRes.error || undefined,
+      castle: castleRes.items,
+      castleError: castleRes.error || undefined,
+    });
+  } catch (e) {
+    res.status(500).json({ success: false, message: e.message });
+  }
+});
+
 // Pin or update an admin override (replaces hardcoded MB_OVERRIDES)
 adminRouter.put('/pin', requireAdmin, async (req, res) => {
   try {
@@ -132,34 +258,51 @@ adminRouter.put('/pin', requireAdmin, async (req, res) => {
       dubsChecked: false,
     });
     if (provider === 'castle') clearCachedStreamsForPrefix('castle:');
+    else { clearMoviboxCache(); clearMbHlsCaches({ tmdb: tmdbId ? String(tmdbId) : '', title: matchedTitle }); }
     res.json({ success: true, item: doc });
   } catch (e) {
     res.status(500).json({ success: false, message: e.message });
   }
 });
 
-// Force re-verify/re-search a single mapping
-adminRouter.post('/:id/revalidate', requireAdmin, async (req, res) => {
+// Deep refetch by TMDB ID / title (clears all caches & pulls latest HD/languages for MovieBox & Castle)
+adminRouter.post('/refetch-title', requireAdmin, async (req, res) => {
   try {
-    const doc = await ProviderMapping.findById(req.params.id).lean();
-    if (!doc) return res.status(404).json({ success: false, message: 'Mapping not found' });
-    invalidateMappingL1(doc.lookupKey, doc.provider);
-    if (doc.provider === 'moviebox') {
-      if (doc.status === 'pinned') {
-        await moviboxDubs({ tmdb: doc.tmdbId, title: doc.matchedTitle, year: doc.matchedYear || 0, type: doc.type });
-      } else {
-        await revalidateMovieboxDoc(doc);
-      }
-    } else {
-      clearCachedStreamsForPrefix('castle:');
-      await revalidateCastleDoc(doc);
+    const tmdbId = /^\d{1,9}$/.test(String(req.body?.tmdbId || '')) ? Number(req.body.tmdbId) : null;
+    const type = req.body?.type === 'tv' ? 'tv' : 'movie';
+    const title = String(req.body?.title || '').trim();
+    const year = Number(req.body?.year) || 0;
+    const onlyProvider = ['moviebox', 'castle'].includes(req.body?.provider) ? req.body.provider : '';
+    if (!tmdbId && !title) {
+      return res.status(400).json({ success: false, message: 'tmdbId or title is required' });
     }
-    const updated = await ProviderMapping.findById(req.params.id).lean();
-    res.json({ success: true, item: updated });
+    const providers = onlyProvider ? [onlyProvider] : ['moviebox', 'castle'];
+    const results = [];
+    for (const p of providers) {
+      const lookupKey = makeLookupKey({ tmdbId, title, year, type });
+      const existing = await ProviderMapping.findOne({ lookupKey, provider: p }).lean().catch(() => null);
+      const r = await refetchProvider({ doc: existing, tmdbId, type, title, year, provider: p }).catch((e) => ({ summary: `${p}: ${e.message}` }));
+      results.push(r.summary);
+    }
+    res.json({ success: true, message: results.join(' | ') });
   } catch (e) {
     res.status(500).json({ success: false, message: e.message });
   }
 });
+
+// Deep refetch a specific mapping (clears L1/route/folder caches, refreshes dubs/HD streams/IDs)
+async function handleRefetchById(req, res) {
+  try {
+    const doc = await ProviderMapping.findById(req.params.id).lean();
+    if (!doc) return res.status(404).json({ success: false, message: 'Mapping not found' });
+    const { item, summary } = await refetchProvider({ doc, provider: doc.provider });
+    res.json({ success: true, item, message: summary });
+  } catch (e) {
+    res.status(500).json({ success: false, message: e.message });
+  }
+}
+adminRouter.post('/:id/refetch', requireAdmin, handleRefetchById);
+adminRouter.post('/:id/revalidate', requireAdmin, handleRefetchById);
 
 adminRouter.delete('/:id', requireAdmin, async (req, res) => {
   try {
@@ -167,6 +310,10 @@ adminRouter.delete('/:id', requireAdmin, async (req, res) => {
     if (doc) {
       invalidateMappingL1(doc.lookupKey, doc.provider);
       if (doc.provider === 'castle') clearCachedStreamsForPrefix('castle:');
+      else {
+        clearMoviboxCache();
+        clearMbHlsCaches({ tmdb: doc.tmdbId ? String(doc.tmdbId) : '', title: doc.matchedTitle, subjectIds: [doc.keys?.subjectId] });
+      }
     }
     res.json({ success: true });
   } catch (e) {
