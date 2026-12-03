@@ -395,6 +395,7 @@ async function buildTitle({ tmdb, title, year, type, se, ep, skipShort = false, 
         streams: out,
         mp4: mp4s,
         cached: !!dubs.cached,
+        pinned: !!dubs.pinned,
         lastSuccessAt: dubs.lastSuccessAt || null,
         expMs: Math.min(...ok.map((m) => m.f.expMs), Date.now() + 6 * 3600e3),
     };

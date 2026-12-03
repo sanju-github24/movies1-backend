@@ -617,6 +617,7 @@ export async function resolveCastle({
       languages: tgt.langs,
       servers,
       cached: fromCache,
+      pinned: isPinned,
       lastSuccessAt: mappingDoc?.lastSuccessAt || null,
     };
 
