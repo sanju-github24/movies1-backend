@@ -32,25 +32,33 @@ router.get("/search", async (req, res) => {
     const fps = VALID_FPS.has(String(req.query.fps || "")) ? String(req.query.fps) : "";
     const page = Math.max(1, Math.min(100, parseInt(req.query.page, 10) || 1));
 
-    const key = `search:${JSON.stringify([query, category, quality, sort, vr, fullLength, minDuration, date, production, fps, page])}`;
-    const data = await remember(key, 10 * 60 * 1000, () => {
-      const args = [
-        "search",
-        "--query", query,
-        "--category", category,
-        "--quality", quality,
-        "--sort", sort,
-        "--min-duration", minDuration,
-        "--date", date,
-        "--production", production,
-        "--fps", fps,
-        "--page", String(page),
-      ];
-      if (vr) args.push("--vr");
-      if (fullLength) args.push("--full-length");
-      return runXh(args, 45000);
-    });
+    const makeSearch = (p) => {
+      const k = `search:${JSON.stringify([query, category, quality, sort, vr, fullLength, minDuration, date, production, fps, p])}`;
+      return remember(k, 10 * 60 * 1000, () => {
+        const args = [
+          "search",
+          "--query", query,
+          "--category", category,
+          "--quality", quality,
+          "--sort", sort,
+          "--min-duration", minDuration,
+          "--date", date,
+          "--production", production,
+          "--fps", fps,
+          "--page", String(p),
+        ];
+        if (vr) args.push("--vr");
+        if (fullLength) args.push("--full-length");
+        return runXh(args, 45000);
+      });
+    };
 
+    const data = await makeSearch(page);
+    if (page === 1 && data.has_more) {
+      makeSearch(2).catch(() => {});
+    }
+
+    res.set("Cache-Control", "public, max-age=300");
     res.json(data);
   } catch (err) {
     res.status(502).json({ ok: false, error: err.message });
@@ -107,6 +115,7 @@ router.get("/categories", async (_req, res) => {
     const data = await remember("categories:all", 6 * 60 * 60 * 1000, () =>
       runXh(["categories"], 40000)
     );
+    res.set("Cache-Control", "public, max-age=3600");
     res.json(data);
   } catch (err) {
     res.status(502).json({ ok: false, error: err.message });
@@ -121,10 +130,16 @@ router.get("/profiles", async (req, res) => {
     const letter = String(req.query.letter || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 2);
     const page = Math.max(1, Math.min(50, parseInt(req.query.page, 10) || 1));
 
-    const key = `profiles:${kind}:${country}:${letter}:${page}`;
-    const data = await remember(key, 30 * 60 * 1000, () =>
-      runXh(["profiles", "--kind", kind, "--country", country, "--letter", letter, "--page", String(page)], 40000)
-    );
+    const loadProfiles = (p) =>
+      remember(`profiles:${kind}:${country}:${letter}:${p}`, 30 * 60 * 1000, () =>
+        runXh(["profiles", "--kind", kind, "--country", country, "--letter", letter, "--page", String(p)], 40000)
+      );
+
+    const data = await loadProfiles(page);
+    if (page === 1 && data.has_more) {
+      loadProfiles(2).catch(() => {});
+    }
+    res.set("Cache-Control", "public, max-age=600");
     res.json(data);
   } catch (err) {
     res.status(502).json({ ok: false, error: err.message });

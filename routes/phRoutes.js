@@ -34,12 +34,15 @@ async function handleList(req, res) {
     const hd = req.query.hd === "1" || req.query.hd === "true";
     const page = Math.max(1, Math.min(50, parseInt(req.query.page, 10) || 1));
 
-    const key = `trending:${JSON.stringify([query, sort, time, hd, page])}`;
-    const data = await remember(key, 10 * 60 * 1000, () => {
-      const args = ["trending", "--query", query, "--sort", sort, "--time", time, "--page", String(page)];
-      if (hd) args.push("--hd");
-      return runPh(args, 45000);
-    });
+    const loadList = (p) =>
+      remember(`trending:${JSON.stringify([query, sort, time, hd, p])}`, 10 * 60 * 1000, () => {
+        const args = ["trending", "--query", query, "--sort", sort, "--time", time, "--page", String(p)];
+        if (hd) args.push("--hd");
+        return runPh(args, 45000);
+      });
+    const data = await loadList(page);
+    if (page === 1 && data.has_more) loadList(2).catch(() => {});
+    res.set("Cache-Control", "public, max-age=300");
     res.json(data);
   } catch (err) {
     res.status(502).json({ ok: false, error: err.message });
@@ -65,6 +68,7 @@ router.get("/categories", async (_req, res) => {
     const data = await remember("categories:all", 6 * 60 * 60 * 1000, () =>
       runPh(["categories"], 40000)
     );
+    res.set("Cache-Control", "public, max-age=3600");
     res.json(data);
   } catch (err) {
     res.status(502).json({ ok: false, error: err.message });
@@ -79,10 +83,13 @@ router.get("/category/:name", async (req, res) => {
     const sort = VALID_SORTS.has(req.query.sort) ? req.query.sort : "";
     const page = Math.max(1, Math.min(50, parseInt(req.query.page, 10) || 1));
 
-    const key = `category:${name}:${sort}:${page}`;
-    const data = await remember(key, 10 * 60 * 1000, () =>
-      runPh(["category", "--name", name, "--sort", sort, "--page", String(page)], 45000)
-    );
+    const loadCat = (p) =>
+      remember(`category:${name}:${sort}:${p}`, 10 * 60 * 1000, () =>
+        runPh(["category", "--name", name, "--sort", sort, "--page", String(p)], 45000)
+      );
+    const data = await loadCat(page);
+    if (page === 1 && data.has_more) loadCat(2).catch(() => {});
+    res.set("Cache-Control", "public, max-age=300");
     res.json(data);
   } catch (err) {
     res.status(502).json({ ok: false, error: err.message });
@@ -93,9 +100,13 @@ router.get("/category/:name", async (req, res) => {
 router.get("/studios", async (req, res) => {
   try {
     const page = Math.max(1, Math.min(50, parseInt(req.query.page, 10) || 1));
-    const data = await remember(`studios:${page}`, 30 * 60 * 1000, () =>
-      runPh(["studios", "--page", String(page)], 40000)
-    );
+    const loadStudios = (p) =>
+      remember(`studios:${p}`, 30 * 60 * 1000, () =>
+        runPh(["studios", "--page", String(p)], 40000)
+      );
+    const data = await loadStudios(page);
+    if (page === 1 && data.has_more) loadStudios(2).catch(() => {});
+    res.set("Cache-Control", "public, max-age=600");
     res.json(data);
   } catch (err) {
     res.status(502).json({ ok: false, error: err.message });
@@ -112,6 +123,7 @@ router.get("/studio/:name", async (req, res) => {
     const data = await remember(`studio:${name}:${page}`, 10 * 60 * 1000, () =>
       runPh(["studio", "--name", name, "--page", String(page)], 45000)
     );
+    res.set("Cache-Control", "public, max-age=300");
     res.json(data);
   } catch (err) {
     res.status(502).json({ ok: false, error: err.message });
@@ -122,9 +134,13 @@ router.get("/studio/:name", async (req, res) => {
 router.get(["/pornstars", "/pornstar"], async (req, res) => {
   try {
     const page = Math.max(1, Math.min(50, parseInt(req.query.page, 10) || 1));
-    const data = await remember(`pornstars:${page}`, 30 * 60 * 1000, () =>
-      runPh(["pornstars", "--page", String(page)], 40000)
-    );
+    const loadPs = (p) =>
+      remember(`pornstars:${p}`, 30 * 60 * 1000, () =>
+        runPh(["pornstars", "--page", String(p)], 40000)
+      );
+    const data = await loadPs(page);
+    if (page === 1 && data.has_more) loadPs(2).catch(() => {});
+    res.set("Cache-Control", "public, max-age=600");
     res.json(data);
   } catch (err) {
     res.status(502).json({ ok: false, error: err.message });
@@ -140,6 +156,7 @@ router.get("/pornstar/:name", async (req, res) => {
     const data = await remember(`pornstar:${name}:${page}`, 10 * 60 * 1000, () =>
       runPh(["pornstar", "--name", name, "--page", String(page)], 45000)
     );
+    res.set("Cache-Control", "public, max-age=300");
     res.json(data);
   } catch (err) {
     res.status(502).json({ ok: false, error: err.message });
