@@ -118,6 +118,15 @@ export async function ensureSeededMappings() {
         { upsert: true }
       );
     }
+    // One-time cleanup: clear Castle negative entries created by the old inverted movieType (1 vs 2) check
+    const migFlag = await mongoose.connection.db.collection('anchorserverconfigs')
+      .findOne({ _id: 'anchorServers', castleTypeFixedV1: true }).catch(() => null);
+    if (!migFlag) {
+      const del = await ProviderMapping.deleteMany({ provider: 'castle', status: 'negative' }).catch(() => ({ deletedCount: 0 }));
+      await mongoose.connection.db.collection('anchorserverconfigs')
+        .updateOne({ _id: 'anchorServers' }, { $set: { castleTypeFixedV1: true } }, { upsert: true }).catch(() => {});
+      if (del?.deletedCount) console.log(`🧹 Cleared ${del.deletedCount} stale Castle negative mappings after movieType fix`);
+    }
   } catch { /* non-fatal */ }
 }
 

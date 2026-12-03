@@ -227,9 +227,21 @@ async function search(keyword) {
 }
 
 function pickYear(m) {
-  const s = String(m.publishTime || m.year || m.releaseTime || m.showTime || '');
-  const y = s.match(/(19|20)\d{2}/);
-  return y ? Number(y[0]) : null;
+  for (const raw of [m.publishTime, m.year, m.releaseTime, m.showTime]) {
+    if (raw == null || raw === '') continue;
+    const s = String(raw).trim();
+    if (/^\d{12,14}$/.test(s)) {
+      const y = new Date(Number(s)).getUTCFullYear();
+      if (y >= 1900 && y <= 2100) return y;
+    } else if (/^\d{9,11}$/.test(s)) {
+      const y = new Date(Number(s) * 1000).getUTCFullYear();
+      if (y >= 1900 && y <= 2100) return y;
+    } else {
+      const ym = s.match(/\b(19|20)\d{2}\b/);
+      if (ym) return Number(ym[0]);
+    }
+  }
+  return null;
 }
 
 // Choose the best search hit for a title (+ optional year + content type).
@@ -248,11 +260,19 @@ function matchNorm(s) {
     .replace(/[^a-z0-9]+/g, ' ').trim();
 }
 const matchToks = (s) => matchNorm(s).split(' ').filter((w) => w && !MATCH_STOP.has(w));
-// Castle's movieType: 1 = movie, 2 = tv/series. null/undefined means unknown.
+// Castle's movieType: 2 = movie, 1 = TV series, 5 = anime/drama series. null/undefined means unknown.
+function castleTypeLabel(rawType) {
+  if (rawType == null) return 'unknown';
+  const n = Number(rawType);
+  if (n === 2) return 'movie';
+  if (n === 1 || n === 5) return 'tv';
+  return 'unknown';
+}
 function typeMatches(h, type) {
   if (!type || h.type == null) return true;   // unknown → allow (safe fallback)
-  const want = type === 'tv' ? 2 : 1;
-  return Number(h.type) === want;
+  const label = castleTypeLabel(h.type);
+  if (label === 'unknown') return true;
+  return label === type;
 }
 function bestMatch(hits, title, year, type) {
   if (!hits.length) return null;
@@ -646,7 +666,7 @@ export async function searchCastleCandidates(keyword, { withDetails = true } = {
     movieId: h.movieId,
     title: h.title,
     year: h.year || null,
-    type: Number(h.type) === 2 ? 'tv' : Number(h.type) === 1 ? 'movie' : 'unknown',
+    type: castleTypeLabel(h.type),
     languages: [],
     seasonMovieIds: {},
   }));
@@ -655,6 +675,13 @@ export async function searchCastleCandidates(keyword, { withDetails = true } = {
       try {
         const det = await detail(item.movieId);
         if (!det) return;
+        if (!item.year) item.year = pickYear(det) || null;
+        if (item.type === 'unknown' && (det.movieType != null || det.type != null)) {
+          item.type = castleTypeLabel(det.movieType ?? det.type);
+        }
+        if (item.type === 'unknown') {
+          item.type = (det.seasons?.length > 0 || (det.episodes?.length || 0) > 1) ? 'tv' : 'movie';
+        }
         const tgt = playTargets(det, null);
         item.languages = (tgt?.langs || []).map((l) => l.name).filter(Boolean);
         const sm = {};
