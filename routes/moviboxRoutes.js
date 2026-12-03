@@ -176,23 +176,39 @@ const cache = new Map();   // key → { at, value }
 registerAnchorConfigCacheClearer(() => cache.clear());
 export function clearMoviboxCache() { cache.clear(); }
 
-export async function searchMovieboxCandidates(keyword, type = 'movie') {
+export async function searchMovieboxCandidates(keyword, type = 'movie', { withDubs = true } = {}) {
   const kw = String(keyword || '').trim();
   if (!kw) return [];
   await ensureGuest();
   const subjectType = type === 'tv' ? 2 : 1;
   const d = await mb('/subject/search', { method: 'POST', body: { keyword: kw, page: 1, perPage: 20, subjectType } });
-  return (d?.items || []).map((x) => ({
+  const list = (d?.items || []).map((x) => ({
     subjectId: String(x.subjectId || ''),
     detailPath: String(x.detailPath || ''),
     title: x.title || '',
     year: yearOf(x.releaseDate) || null,
     releaseDate: x.releaseDate || '',
     type: Number(x.subjectType) === 2 ? 'tv' : 'movie',
+    dubs: [],
   })).filter((x) => x.subjectId && x.detailPath);
+
+  if (withDubs && list.length) {
+    // Fetch each top candidate's dub list in parallel (capped at 6) so the admin
+    // immediately sees the dub count & languages and stores them when pinning.
+    await Promise.all(list.slice(0, 6).map(async (item) => {
+      try {
+        item.dubs = await fetchDetailDubs(item);
+      } catch {
+        item.dubs = [{ subjectId: item.subjectId, detailPath: item.detailPath, language: 'Original', code: '', original: true }];
+      }
+    }));
+  }
+  return list;
 }
 
-const DUBS_TTL_MS = 48 * 3600_000;
+export { fetchDetailDubs };
+
+const DUBS_TTL_MS = 7 * 86_400_000;
 const isDefinitiveMbMissing = (err) => {
   const msg = String(err?.message || err || '');
   return /not found|404|no data|no such|does not exist|invalid subject/i.test(msg);
@@ -271,10 +287,10 @@ export async function moviboxDubs({ tmdb, title, year = 0, type = '', forceRefre
     if (!forceRefresh && doc.status === 'negative') return { negative: true };
     const keys = doc.keys || {};
     if (keys.subjectId && keys.detailPath && (!forceRefresh || doc.status === 'pinned')) {
-      const dubsStale = forceRefresh || !keys.dubs?.length || !doc.dubsCheckedAt
-        || (Date.now() - new Date(doc.dubsCheckedAt).getTime() > DUBS_TTL_MS);
+      const hasDubs = Array.isArray(keys.dubs) && keys.dubs.length > 0;
+      const dubsExpired = !doc.dubsCheckedAt || (Date.now() - new Date(doc.dubsCheckedAt).getTime() > DUBS_TTL_MS);
       let versions = keys.dubs || [];
-      if (dubsStale) {
+      if (forceRefresh || !hasDubs) {
         try {
           versions = await singleFlight(`mb:dubs:${keys.subjectId}:${forceRefresh ? 'f' : 'n'}`, async () => {
             const fresh = await fetchDetailDubs({ subjectId: keys.subjectId, detailPath: keys.detailPath });
@@ -284,6 +300,12 @@ export async function moviboxDubs({ tmdb, title, year = 0, type = '', forceRefre
         } catch {
           if (!versions.length) versions = [{ subjectId: keys.subjectId, detailPath: keys.detailPath, language: 'Original', code: '', original: true }];
         }
+      } else if (dubsExpired) {
+        // Already have dubs in DB: serve immediately without waiting, refresh silently in background.
+        singleFlight(`mb:dubs:bg:${keys.subjectId}`, async () => {
+          const fresh = await fetchDetailDubs({ subjectId: keys.subjectId, detailPath: keys.detailPath });
+          if (fresh?.length) await updateMappingKeys({ tmdbId: tmdb, title, year, type: kType, provider: 'moviebox', patchKeys: { dubs: fresh }, dubsChecked: true });
+        }).catch(() => {});
       }
       // Background stale-while-revalidate if mapping is older than 14 days
       if (!forceRefresh && needsRevalidation(doc)) {

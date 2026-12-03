@@ -638,16 +638,35 @@ export const resolve = async (req, res) => {
   }
 };
 
-export async function searchCastleCandidates(keyword) {
+export async function searchCastleCandidates(keyword, { withDetails = true } = {}) {
   const kw = String(keyword || '').trim();
   if (!kw) return [];
   const hits = await search(kw);
-  return hits.map((h) => ({
+  const list = hits.map((h) => ({
     movieId: h.movieId,
     title: h.title,
     year: h.year || null,
     type: Number(h.type) === 2 ? 'tv' : Number(h.type) === 1 ? 'movie' : 'unknown',
+    languages: [],
+    seasonMovieIds: {},
   }));
+  if (withDetails && list.length) {
+    await Promise.all(list.slice(0, 5).map(async (item) => {
+      try {
+        const det = await detail(item.movieId);
+        if (!det) return;
+        const tgt = playTargets(det, null);
+        item.languages = (tgt?.langs || []).map((l) => l.name).filter(Boolean);
+        const sm = {};
+        for (const s of det.seasons || []) {
+          if (s.number != null && s.movieId) sm[String(s.number)] = String(s.movieId);
+        }
+        item.seasonMovieIds = sm;
+      } catch { /* non-fatal */ }
+    }));
+  }
+  return list;
 }
 
+export { detail as castleDetail };
 export default { resolve, resolveCastle, revalidateCastleDoc, searchCastleCandidates };

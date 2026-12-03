@@ -239,7 +239,7 @@ async function tmdbOriginal(type, tmdb) {
    On a miss, ask ANCHOR_MB (Vercel Mumbai) or moviboxDubs and save the
    resolved keys into MongoDB for instant recovery next time. */
 const ANCHOR_MB = process.env.ANCHOR_MB_LOOKUP || 'https://m3u8-player-orcin.vercel.app/api/movibox';
-const DUBS_TTL_MS = 48 * 3600_000;
+const DUBS_TTL_MS = 7 * 86_400_000;
 async function findVersions({ tmdb, title, year, type, forceRefresh = false }) {
     const doc = await getMapping({ tmdbId: tmdb, title, year, type, provider: 'moviebox' });
     if (doc) {
@@ -249,14 +249,24 @@ async function findVersions({ tmdb, title, year, type, forceRefresh = false }) {
             return mb && !mb.negative ? mb : null;
         }
         const dubs = doc.keys?.dubs || [];
-        const freshDubs = !forceRefresh && dubs.length && doc.dubsCheckedAt && (Date.now() - new Date(doc.dubsCheckedAt).getTime() <= DUBS_TTL_MS);
-        if (freshDubs) {
+        if (!forceRefresh && dubs.length) {
+            // Serve saved dubs immediately from DB without re-searching every time.
+            // If dubsCheckedAt is old (>7d), refresh dubs in the background without blocking playback.
+            const expired = !doc.dubsCheckedAt || (Date.now() - new Date(doc.dubsCheckedAt).getTime() > DUBS_TTL_MS);
+            if (expired && doc.keys?.subjectId && doc.keys?.detailPath) {
+                moviboxDubs({ tmdb, title: doc.matchedTitle || title, year: doc.matchedYear || year, type, forceRefresh: true }).catch(() => {});
+            }
             return {
                 title: doc.matchedTitle || title,
                 versions: dubs.map((d) => ({ subjectId: String(d.subjectId), language: d.language || '', code: d.code || '', original: !!d.original })),
                 cached: true,
                 lastSuccessAt: doc.lastSuccessAt || null,
             };
+        }
+        // Saved subjectId/detailPath exists but dubs array was empty: fetch dubs directly via moviboxDubs
+        if (!forceRefresh && doc.keys?.subjectId && doc.keys?.detailPath) {
+            const mb = await moviboxDubs({ tmdb, title: doc.matchedTitle || title, year: doc.matchedYear || year, type });
+            if (mb && !mb.negative) return mb;
         }
     }
     if (tmdb && !isCircuitOpen('moviebox')) {

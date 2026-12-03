@@ -6,9 +6,9 @@ import {
   saveMapping, reportMappingSuccess, reportMappingFailure,
   invalidateMappingL1, clearCachedStreamsForPrefix, makeLookupKey,
 } from '../utils/providerCache.js';
-import { clearMoviboxCache, searchMovieboxCandidates } from './moviboxRoutes.js';
+import { clearMoviboxCache, searchMovieboxCandidates, fetchDetailDubs } from './moviboxRoutes.js';
 import { resolveMbHlsTitle, clearMbHlsCaches } from './mbHlsRoutes.js';
-import { resolveCastle, searchCastleCandidates } from '../controllers/castleController.js';
+import { resolveCastle, searchCastleCandidates, castleDetail } from '../controllers/castleController.js';
 
 async function tmdbMetaFor(tmdbId, type = 'movie') {
   const clean = String(tmdbId || '').replace(/\D/g, '');
@@ -222,24 +222,46 @@ adminRouter.put('/pin', requireAdmin, async (req, res) => {
     const provider = ['moviebox', 'castle'].includes(req.body?.provider) ? req.body.provider : '';
     const type = req.body?.type === 'tv' ? 'tv' : 'movie';
     const tmdbId = /^\d{1,9}$/.test(String(req.body?.tmdbId || '')) ? Number(req.body.tmdbId) : null;
-    const matchedTitle = String(req.body?.matchedTitle || '').trim();
-    const matchedYear = Number(req.body?.matchedYear) || null;
+    let matchedTitle = String(req.body?.matchedTitle || '').trim();
+    let matchedYear = Number(req.body?.matchedYear) || null;
     if (!provider || (!tmdbId && !matchedTitle)) {
       return res.status(400).json({ success: false, message: 'provider and tmdbId (or matchedTitle) are required' });
     }
+    if (!matchedTitle && tmdbId) {
+      const tm = await tmdbMetaFor(tmdbId, type);
+      matchedTitle = tm.title;
+      if (!matchedYear) matchedYear = tm.year || null;
+    }
 
     let keys = {};
+    let dubsChecked = false;
     if (provider === 'moviebox') {
       const subjectId = String(req.body?.subjectId || '').trim();
       const detailPath = String(req.body?.detailPath || '').trim();
       if (!subjectId || !detailPath) {
         return res.status(400).json({ success: false, message: 'MovieBox requires subjectId and detailPath' });
       }
-      keys = { subjectId, detailPath, dubs: Array.isArray(req.body?.dubs) ? req.body.dubs : [] };
+      let dubs = Array.isArray(req.body?.dubs) && req.body.dubs.length ? req.body.dubs : [];
+      if (!dubs.length) {
+        // Fetch all dubs + their subjectIds immediately so repeat access resolves from DB
+        try { dubs = await fetchDetailDubs({ subjectId, detailPath }); } catch { dubs = []; }
+      }
+      dubsChecked = dubs.length > 0;
+      keys = { subjectId, detailPath, dubs };
     } else {
       const movieId = String(req.body?.movieId || '').replace(/[^0-9]/g, '');
       if (!movieId) return res.status(400).json({ success: false, message: 'Castle requires numeric movieId' });
-      const seasonMovieIds = (req.body?.seasonMovieIds && typeof req.body.seasonMovieIds === 'object') ? req.body.seasonMovieIds : {};
+      let seasonMovieIds = (req.body?.seasonMovieIds && typeof req.body.seasonMovieIds === 'object') ? req.body.seasonMovieIds : {};
+      if (type === 'tv' && !Object.keys(seasonMovieIds).length) {
+        try {
+          const det = await castleDetail(movieId);
+          const sm = {};
+          for (const s of det?.seasons || []) {
+            if (s.number != null && s.movieId) sm[String(s.number)] = String(s.movieId);
+          }
+          seasonMovieIds = sm;
+        } catch { /* non-fatal */ }
+      }
       keys = { movieId, seasonMovieIds };
     }
 
@@ -255,7 +277,7 @@ adminRouter.put('/pin', requireAdmin, async (req, res) => {
       matchScore: 1,
       source: 'admin',
       status: 'pinned',
-      dubsChecked: false,
+      dubsChecked,
     });
     if (provider === 'castle') clearCachedStreamsForPrefix('castle:');
     else { clearMoviboxCache(); clearMbHlsCaches({ tmdb: tmdbId ? String(tmdbId) : '', title: matchedTitle }); }
