@@ -3,8 +3,8 @@
 // order. The frontend (utils/anchorTmdb.js) reads GET / and builds its provider
 // list from it; the admin sets it with PUT /.
 //
-//   GET  /         { order:[key,...] }   public, cached — the enabled sources in order
-//   PUT  /         { order:[key,...] }   admin only — save the order (omitted keys = disabled)
+//   GET  /         { order:[key,...], movieboxSkipShort:boolean }   public
+//   PUT  /         { order?:[key,...], movieboxSkipShort?:boolean } admin only
 //
 // Keys: own, castle, moviebox, languages, singularity, bingr, filmu.
 // =====================================================================
@@ -19,30 +19,73 @@ const DEFAULT_ORDER = ['own', 'castle', 'moviebox', 'languages', 'singularity', 
 const schema = new mongoose.Schema({
   _id: { type: String, default: 'anchorServers' },
   order: { type: [String], default: [] },
+  movieboxSkipShort: { type: Boolean, default: false },
   updatedBy: { type: String, default: '' },
   updatedAt: { type: Date, default: Date.now },
 }, { versionKey: false });
 const AnchorServerConfig = mongoose.models.anchorServerConfig
   || mongoose.model('anchorServerConfig', schema);
 
+// Short in-memory cache so MovieBox resolvers don't hit MongoDB on every request,
+// invalidated immediately when the admin updates the setting.
+let _skipShortCache = null; // { value: boolean, at: number }
+const _cacheClearers = new Set();
+export function registerAnchorConfigCacheClearer(fn) {
+  if (typeof fn === 'function') _cacheClearers.add(fn);
+}
+export async function getMovieboxSkipShort() {
+  if (_skipShortCache && Date.now() - _skipShortCache.at < 30_000) return _skipShortCache.value;
+  try {
+    const doc = await AnchorServerConfig.findById('anchorServers').lean();
+    const val = !!doc?.movieboxSkipShort;
+    _skipShortCache = { value: val, at: Date.now() };
+    return val;
+  } catch {
+    return false;
+  }
+}
+
 const router = express.Router();
 
 router.get('/', async (_req, res) => {
   const doc = await AnchorServerConfig.findById('anchorServers').lean().catch(() => null);
+  const movieboxSkipShort = !!doc?.movieboxSkipShort;
+  _skipShortCache = { value: movieboxSkipShort, at: Date.now() };
   res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
-  res.json({ order: doc?.order?.length ? doc.order : DEFAULT_ORDER, keys: SERVER_KEYS, default: DEFAULT_ORDER });
+  res.json({
+    order: doc?.order?.length ? doc.order : DEFAULT_ORDER,
+    keys: SERVER_KEYS,
+    default: DEFAULT_ORDER,
+    movieboxSkipShort,
+  });
 });
 
 router.put('/', requireAdmin, async (req, res) => {
-  const raw = Array.isArray(req.body?.order) ? req.body.order : null;
-  if (!raw) return res.status(400).json({ success: false, message: 'order must be an array of server keys' });
-  // keep only known keys, no duplicates
-  const order = [...new Set(raw.filter((k) => SERVER_KEYS.includes(k)))];
+  const hasOrder = Array.isArray(req.body?.order);
+  const hasSkip = typeof req.body?.movieboxSkipShort === 'boolean';
+  if (!hasOrder && !hasSkip) {
+    return res.status(400).json({ success: false, message: 'Provide order array and/or movieboxSkipShort boolean' });
+  }
   const by = String(await emailFrom(req) || '');
-  await AnchorServerConfig.findByIdAndUpdate('anchorServers',
-    { order, updatedBy: by, updatedAt: new Date() }, { upsert: true });
-  console.log(`🎬 AnchorHD server order → ${order.join(', ')} by ${by || 'admin'}`);
-  res.json({ success: true, order });
+  const update = { updatedBy: by, updatedAt: new Date() };
+  if (hasOrder) {
+    // keep only known keys, no duplicates
+    update.order = [...new Set(req.body.order.filter((k) => SERVER_KEYS.includes(k)))];
+  }
+  if (hasSkip) {
+    update.movieboxSkipShort = req.body.movieboxSkipShort;
+  }
+  const doc = await AnchorServerConfig.findByIdAndUpdate(
+    'anchorServers',
+    { $set: update },
+    { upsert: true, new: true }
+  ).lean();
+  const order = doc?.order?.length ? doc.order : DEFAULT_ORDER;
+  const movieboxSkipShort = !!doc?.movieboxSkipShort;
+  _skipShortCache = { value: movieboxSkipShort, at: Date.now() };
+  for (const fn of _cacheClearers) { try { fn(); } catch {} }
+  console.log(`🎬 AnchorHD config → order:[${order.join(', ')}] movieboxSkipShort:${movieboxSkipShort} by ${by || 'admin'}`);
+  res.json({ success: true, order, movieboxSkipShort });
 });
 
 export default router;

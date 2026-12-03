@@ -29,6 +29,7 @@ import express from 'express';
 import crypto from 'crypto';
 import { TMDB_API_KEY } from './tmdbRoutes.js';
 import { domainOf } from '../utils/siteDomains.js';
+import { getMovieboxSkipShort, registerAnchorConfigCacheClearer } from './anchorServerRoutes.js';
 
 const router = express.Router();
 
@@ -148,23 +149,26 @@ const isNotice = (u) => /index_4\d\d\.m3u8/i.test(u || '')
   || (/macdn\.aoneroom\.com/i.test(u || '') && /\/other\//i.test(u || ''))
   || /\/other\/\d{4}\/\d{2}\/\d{2}\/.*\.mp4/i.test(u || '');
 
-async function streamsFor(dub, se, ep) {
+async function streamsFor(dub, se, ep, skipShort = false) {
   const watchPage = `${BASE()}/movies/${dub.detailPath}?id=${dub.subjectId}&type=/movie/detail&detailSe=${se || ''}&detailEp=${ep || ''}&lang=en`;
   const d = await mb(`/subject/play?subjectId=${dub.subjectId}&se=${se || 0}&ep=${ep || 0}&detailPath=${dub.detailPath}&streamSignType=1`, { referer: watchPage });
   const dash = (d.dash || [])[0];
   const signed = (x) => ({ Referer: REFERER(), ...(x?.signHeaderKey && x?.signCookie ? { [x.signHeaderKey]: x.signCookie } : {}) });
   return {
     available: !!d.hasResource,
-    mpd: dash && !isNotice(dash.url) ? { url: dash.url, resolutions: dash.resolutions, codec: dash.codecName, size: Number(dash.size) || null, headers: signed(dash) } : null,
-    mp4: (d.streams || []).filter((s) => !isNotice(s.url)
+    mpd: dash && (!skipShort || !isNotice(dash.url)) ? { url: dash.url, resolutions: dash.resolutions, codec: dash.codecName, size: Number(dash.size) || null, headers: signed(dash) } : null,
+    mp4: (d.streams || []).filter((s) => !skipShort || (
+      !isNotice(s.url)
       && (!s.duration && !s.durationSecond ? true : (Number(s.duration || s.durationSecond) >= 30))
-      && (!s.size || Number(s.size) >= 10 * 1024 * 1024))
+      && (!s.size || Number(s.size) >= 10 * 1024 * 1024)
+    ))
       .map((s) => ({ url: s.url, resolution: `${s.resolutions}p`, size: Number(s.size) || null, codec: s.codecName, headers: signed(s) }))
       .sort((a, b) => parseInt(b.resolution, 10) - parseInt(a.resolution, 10)),
   };
 }
 
 const cache = new Map();   // key → { at, value }
+registerAnchorConfigCacheClearer(() => cache.clear());
 
 /* A title's language versions on MoviBox, without their streams: the
    subject ids the TV app's API plays (see mbHlsRoutes.js). By TMDB id, or by
@@ -204,7 +208,8 @@ router.get('/', async (req, res) => {
     else if (req.query.title) titles = [String(req.query.title).slice(0, 200)];
     else return res.status(400).json({ error: 'tmdb or title is required' });
 
-    const key = `${titles[0]}|${year}|${kind}|${se}|${ep}`;
+    const skipShort = await getMovieboxSkipShort();
+    const key = `${titles[0]}|${year}|${kind}|${se}|${ep}|skip=${skipShort ? 1 : 0}`;
     const hit = cache.get(key);
     if (hit && Date.now() - hit.at < 20 * 60e3) return res.json(hit.value);
 
@@ -217,7 +222,7 @@ router.get('/', async (req, res) => {
     const languages = [];
     for (const dub of versions) {   // one at a time: the site resets connections that come too fast
       try {
-        languages.push({ language: dub.lanName, code: dub.lanCode, original: !!dub.original, subjectId: dub.subjectId, detailPath: dub.detailPath, ...(await streamsFor(dub, se, ep)) });
+        languages.push({ language: dub.lanName, code: dub.lanCode, original: !!dub.original, subjectId: dub.subjectId, detailPath: dub.detailPath, ...(await streamsFor(dub, se, ep, skipShort)) });
       } catch (e) {
         languages.push({ language: dub.lanName, code: dub.lanCode, original: !!dub.original, subjectId: dub.subjectId, detailPath: dub.detailPath, error: e.message });
       }

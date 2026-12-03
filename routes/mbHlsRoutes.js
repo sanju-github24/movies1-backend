@@ -33,6 +33,7 @@
 import express from 'express';
 import crypto from 'crypto';
 import { moviboxDubs } from './moviboxRoutes.js';
+import { getMovieboxSkipShort, registerAnchorConfigCacheClearer } from './anchorServerRoutes.js';
 import { TMDB_API_KEY } from './tmdbRoutes.js';
 
 const router = express.Router();
@@ -100,21 +101,23 @@ async function signedFolder(subjectId, se, ep) {
         || /(?:^|\.)aoneroom\.com\/other\//i.test(u || '')
         || (/macdn\.aoneroom\.com/i.test(u || '') && /\/other\//i.test(u || ''))
         || /\/other\/\d{4}\/\d{2}\/\d{2}\/.*\.mp4/i.test(u || '');
-    const s = (d.data?.streams || [])
-        .filter((x) => !isNotice(x.url))
-        .find((x) => /\.mpd(\?|$)/.test(x.url || '') && x.signCookie);
+    const mpdCandidates = (d.data?.streams || [])
+        .filter((x) => /\.mpd(\?|$)/.test(x.url || '') && x.signCookie);
+    const s = mpdCandidates.find((x) => !isNotice(x.url)) || mpdCandidates[0] || null;
     /* The H.264 MP4s beside it, signed in their URLs and served with CORS:
-       what a dub without DASH has, and what a browser without HEVC plays. */
+       what a dub without DASH has, and what a browser without HEVC plays.
+       Duration/notice filtering is applied in buildTitle so toggling the admin
+       setting takes effect immediately without stale folder cache entries. */
     const mp4 = (d.data?.resources || []).map((x) => ({
         url: x.url || x.resourceLink,
         resolution: parseInt(x.resolution, 10) || 0,
         codec: String(x.codec || ''),
         duration: Number(x.duration || x.durationSecond || x.duration_second || 0),
-        size: Number(x.size || 0)
+        size: Number(x.size || 0),
+        isNotice: isNotice(x.url || x.resourceLink),
     }))
-        .filter((x) => /^https:/.test(x.url || '') && !/hevc|h265/i.test(x.codec) && !isNotice(x.url)
-            && (!x.duration || x.duration >= 30)
-            && (!x.size || x.size >= 10 * 1024 * 1024)).sort((a, b) => b.resolution - a.resolution);
+        .filter((x) => /^https:/.test(x.url || '') && !/hevc|h265/i.test(x.codec))
+        .sort((a, b) => b.resolution - a.resolution);
     let value = null;
     if (s) {
         const c = Object.fromEntries(String(s.signCookie).split(';').map((x) => x.trim()).filter(Boolean)
@@ -128,6 +131,7 @@ async function signedFolder(subjectId, se, ep) {
             value = {
                 mp4,
                 mpd: s.url,
+                mpdIsNotice: isNotice(s.url),
                 base: s.url.replace(/[^/]+$/, ''),
                 q: `Policy=${c['CloudFront-Policy']}&Signature=${c['CloudFront-Signature']}&Key-Pair-Id=${c['CloudFront-Key-Pair-Id']}`,
                 expMs,
@@ -249,6 +253,7 @@ async function findVersions({ tmdb, title, year, type }) {
 
 const streams = new Map();   // key → { at, expMs, members: [{ name, code, base, q, mpd }] }
 const titles = new Map();    // title key → { at, expMs, value }
+registerAnchorConfigCacheClearer(() => { titles.clear(); });
 const SAME_CUT = 1.5;        // seconds
 
 async function mapLimit(list, n, fn) {
@@ -260,7 +265,7 @@ async function mapLimit(list, n, fn) {
     return out;
 }
 
-async function buildTitle({ tmdb, title, year, type, se, ep }) {
+async function buildTitle({ tmdb, title, year, type, se, ep, skipShort = false }) {
     const [dubs, origName] = await Promise.all([findVersions({ tmdb, title, year, type }), tmdbOriginal(type, tmdb)]);
     if (!dubs) return { streams: [], mp4: [] };
     // A subtitled copy ("Arabic sub") has the original's audio: nothing to add.
@@ -270,14 +275,14 @@ async function buildTitle({ tmdb, title, year, type, se, ep }) {
         const f = await signedFolder(v.subjectId, se, ep);
         if (!f) return null;
         for (const x of f.mp4 || []) {
-            if (isNotice(x.url || '') || (x.duration && x.duration < 30) || (x.size && x.size < 10 * 1024 * 1024)) continue;
+            if (skipShort && (x.isNotice || (x.duration && x.duration < 30) || (x.size && x.size < 10 * 1024 * 1024))) continue;
             mp4.push({ subjectId: v.subjectId, name: nameFrom(v, '', origName), code: v.code || '', resolution: x.resolution, url: x.url, original: v.original });
         }
-        if (!f.mpd) return null;
+        if (!f.mpd || (skipShort && f.mpdIsNotice)) return null;
         const r = await fetch(`${f.mpd}?${f.q}`, { signal: AbortSignal.timeout(20000) });
         if (!r.ok) return null;
         const mpd = parseMpd(await r.text());
-        if (!mpd.video.length || !mpd.audio.length || (mpd.total > 0 && (mpd.total < 30 || mpd.total < 180))) return null;
+        if (!mpd.video.length || !mpd.audio.length || (skipShort && mpd.total > 0 && mpd.total < 30)) return null;
         const name = nameFrom(v, mpd.audio[0].lang, origName);
         return { v, f, mpd, name, code: CODE_OF[name] || mpd.audio[0].lang || v.code || 'und' };
     });
@@ -312,13 +317,14 @@ router.get('/title', async (req, res) => {
     const tmdb = /^\d{1,9}$/.test(String(req.query.tmdb || '')) ? String(req.query.tmdb) : '';
     const title = String(req.query.title || '').slice(0, 200);
     if (!tmdb && !title) return res.status(400).json({ error: 'tmdb or title is required', streams: [] });
-    const k = `${tmdb || title.toLowerCase()}|${req.query.year || ''}|${type}|${se}|${ep}`;
+    const skipShort = await getMovieboxSkipShort();
+    const k = `${tmdb || title.toLowerCase()}|${req.query.year || ''}|${type}|${se}|${ep}|skip=${skipShort ? 1 : 0}`;
     const hit = titles.get(k);
     // Kept while the signatures hold (less an hour), and while its streams are still here.
     if (hit && Date.now() < hit.expMs - 3600e3 && Date.now() - hit.at < 12 * 3600e3
         && hit.value.streams.every((s) => streams.has(s.url.split('/')[3]))) return res.json(hit.value);
     try {
-        const value = await buildTitle({ tmdb, title, year: Number(req.query.year) || 0, type, se, ep });
+        const value = await buildTitle({ tmdb, title, year: Number(req.query.year) || 0, type, se, ep, skipShort });
         titles.set(k, { at: Date.now(), expMs: value.expMs || Date.now() + 3600e3, value });
         if (titles.size > 1000) titles.delete(titles.keys().next().value);
         res.json(value);
