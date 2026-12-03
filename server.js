@@ -33,6 +33,8 @@ import geminiRoutes from './routes/geminiRoutes.js';
 import autofillRouter from './routes/autofill.js';
 import saavnRouter, { searchSongs } from './routes/saavnRoutes.js';
 import radioRouter from './routes/radioRoutes.js';
+import xhRouter from './routes/xhRoutes.js';
+import phRouter from './routes/phRoutes.js';
 import trendingRouter from './routes/trendingRoutes.js';
 import { events as cricfyEvents } from './controllers/cricfyController.js';
 import { resolve as netmirrorResolve } from './controllers/netmirrorController.js';
@@ -939,7 +941,9 @@ app.get('/health', (_req, res) => res.json({ ok: true, uptime: Math.round(proces
 app.use('/api/analytics', analyticsRouter);
 app.use('/api/qr-login', qrLoginRouter);       // scan to sign in: a signed-in phone approves a new browser
 app.use('/api/iptv', iptvRouter);                // open IPTV channels from the darkbyteprojects feed (no DRM)
-app.use('/api/tblasters', tblastersRouter);     // 1TamilBlasters: direct .mkv downloads + playable source      // our own visitor tracking, read on Admin → Analytics
+app.use('/api/tblasters', tblastersRouter);     // 1TamilBlasters: direct .mkv downloads + playable source
+app.use('/api/xh', xhRouter);                   // xHamster: search, categories, profiles, shorts, video streams
+app.use('/api/ph', phRouter);                   // Pornhub (p-api): trending, random, categories, studios, pornstars, video streams      // our own visitor tracking, read on Admin → Analytics
 
 async function fetchBCCI(url) {
   const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });

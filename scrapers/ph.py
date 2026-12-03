@@ -1,0 +1,772 @@
+#!/usr/bin/env python3
+"""CLI JSON bridge implementing brian404/pornhub-api (p-api) + enriched metadata & HLS streams."""
+
+from __future__ import annotations
+
+import argparse
+import html as html_lib
+import json
+import random
+import re
+import sys
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, urlencode, urljoin
+
+# Ensure local .pydeps directory is importable even if invoked outside server.js
+_BACKEND_DIR = Path(__file__).resolve().parent.parent
+_PYDEPS_DIR = _BACKEND_DIR / ".pydeps"
+if _PYDEPS_DIR.is_dir() and str(_PYDEPS_DIR) not in sys.path:
+    sys.path.insert(0, str(_PYDEPS_DIR))
+
+from bs4 import BeautifulSoup
+from curl_cffi import requests
+
+PH_PRIMARY = "https://www.pornhub.org"
+PH_ALT = "https://www.pornhub.com"
+CF_WORKER = "https://jtv-proxy.sanjusanjay0444.workers.dev/"
+PH_HEADERS = {
+    "Cookie": "accessAgeDisclaimerPH=1; cookieConsent=3",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": f"{PH_PRIMARY}/",
+}
+
+
+def _fetch_html(path_or_url: str, timeout: int = 14) -> tuple[str, str]:
+    """Fetch Pornhub HTML via curl_cffi (.org then .com, falling back to Cloudflare worker)."""
+    if path_or_url.startswith("http"):
+        rel = re.sub(r"^https?://(?:www\.)?pornhub\.(?:org|com)", "", path_or_url)
+    else:
+        rel = path_or_url if path_or_url.startswith("/") else f"/{path_or_url}"
+
+    session = requests.Session(impersonate="chrome")
+    candidates = [
+        f"{PH_PRIMARY}{rel}",
+        f"{PH_ALT}{rel}",
+        f"{CF_WORKER}?url={quote(f'{PH_ALT}{rel}', safe='')}",
+    ]
+    last_err: Exception | None = None
+    for target in candidates:
+        try:
+            resp = session.get(target, headers=PH_HEADERS, timeout=timeout, allow_redirects=True)
+            if resp.status_code == 200 and resp.text and len(resp.text) > 2000:
+                return resp.text, str(resp.url or target)
+        except Exception as exc:
+            last_err = exc
+            continue
+    raise RuntimeError(f"Failed to fetch {rel}: {last_err}")
+
+
+def _extract_cards(soup: BeautifulSoup, limit: int = 40) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for li in soup.select("li.pcVideoListItem[data-video-vkey], [data-video-vkey]"):
+        vkey = (li.get("data-video-vkey") or "").strip()
+        if not vkey or vkey in seen:
+            continue
+        seen.add(vkey)
+
+        img = li.select_one("img")
+        a_title = li.select_one(".title a") or li.select_one("a[title]")
+        title = ""
+        if a_title:
+            title = (a_title.get("title") or a_title.get_text(" ", strip=True) or "").strip()
+        if not title and img:
+            title = (img.get("alt") or "").strip()
+        title = html_lib.unescape(title or f"Video {vkey}")
+
+        thumb = ""
+        if img:
+            thumb = (
+                img.get("data-src")
+                or img.get("data-thumb_url")
+                or img.get("data-mediumthumb")
+                or img.get("src")
+                or ""
+            ).strip()
+        if thumb.startswith("data:image"):
+            thumb = ""
+
+        preview_el = li.select_one("[data-mediabook]")
+        preview_video = (preview_el.get("data-mediabook") or "").strip() if preview_el else ""
+
+        dur_el = li.select_one(".duration")
+        duration = dur_el.get_text(strip=True) if dur_el else ""
+
+        views_el = li.select_one(".views var") or li.select_one(".views")
+        views = views_el.get_text(strip=True) if views_el else ""
+
+        author_el = li.select_one(".usernameWrap a")
+        uploader = None
+        if author_el:
+            a_href = (author_el.get("href") or "").strip()
+            a_name = author_el.get_text(strip=True)
+            if a_name:
+                kind = "channel" if "/channels/" in a_href else ("pornstar" if "/pornstar/" in a_href else "model")
+                uploader = {
+                    "name": a_name,
+                    "url": urljoin(PH_PRIMARY, a_href) if a_href else "",
+                    "slug": a_href.rstrip("/").split("/")[-1] if a_href else "",
+                    "kind": kind,
+                }
+
+        is_hd = bool(li.select_one(".hd-thumbnail"))
+
+        items.append({
+            "id": vkey,
+            "video_id": vkey,
+            "title": title,
+            "url": f"{PH_PRIMARY}/view_video.php?viewkey={vkey}",
+            "embed_url": f"{PH_PRIMARY}/embed/{vkey}",
+            "thumbnail": thumb,
+            "preview_video": preview_video,
+            "duration": duration,
+            "views": views,
+            "is_hd": is_hd,
+            "uploader": uploader,
+        })
+        if len(items) >= limit:
+            break
+
+    # Fallback: plain anchors if layout shifted
+    if not items:
+        for a in soup.select('a[href*="/view_video.php?viewkey="]'):
+            href = a.get("href") or ""
+            m = re.search(r"viewkey=([^&]+)", href)
+            if not m:
+                continue
+            vkey = m.group(1)
+            if vkey in seen:
+                continue
+            seen.add(vkey)
+            img = a.select_one("img")
+            items.append({
+                "id": vkey,
+                "video_id": vkey,
+                "title": (a.get("title") or (img.get("alt") if img else "") or vkey).strip(),
+                "url": f"{PH_PRIMARY}/view_video.php?viewkey={vkey}",
+                "embed_url": f"{PH_PRIMARY}/embed/{vkey}",
+                "thumbnail": (img.get("data-src") or img.get("src") or "") if img else "",
+                "preview_video": "",
+                "duration": "",
+                "views": "",
+                "is_hd": False,
+                "uploader": None,
+            })
+            if len(items) >= limit:
+                break
+
+    return items
+
+
+def _has_next_page(soup: BeautifulSoup) -> bool:
+    return bool(soup.select_one("li.page_next:not(.disabled) a, a[rel='next']"))
+
+
+def _get_categories_list() -> list[dict[str, Any]]:
+    html, _ = _fetch_html("/categories")
+    m = re.search(r"allCategoriesCombined\s*=\s*JSON\.parse\('(.+?)'\);", html)
+    cats: list[dict[str, Any]] = []
+    if m:
+        raw_json = m.group(1).replace(r"\"", '"')
+        try:
+            data = json.loads(raw_json)
+            for row in data:
+                if not isinstance(row, dict) or not row.get("name"):
+                    continue
+                name = str(row["name"]).strip()
+                slug = str(row.get("slug") or re.sub(r"\s+", "-", name.lower())).strip()
+                cats.append({
+                    "id": row.get("id"),
+                    "name": name,
+                    "slug": slug,
+                    "url": urljoin(PH_PRIMARY, str(row.get("url") or f"/video?c={row.get('id')}")),
+                    "video_count": row.get("video_count") or 0,
+                })
+        except Exception:
+            pass
+
+    if not cats:
+        soup = BeautifulSoup(html, "html.parser")
+        seen = set()
+        for a in soup.select('a[href*="/video?c="], a[href^="/categories/"]'):
+            name = a.get_text(" ", strip=True)
+            href = a.get("href") or ""
+            cid_m = re.search(r"[?&]c=(\d+)", href)
+            slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+            if not name or not slug or slug in seen:
+                continue
+            seen.add(slug)
+            cats.append({
+                "id": int(cid_m.group(1)) if cid_m else None,
+                "name": name,
+                "slug": slug,
+                "url": urljoin(PH_PRIMARY, href),
+                "video_count": 0,
+            })
+    return cats
+
+
+def cmd_trending(args: argparse.Namespace) -> dict[str, Any]:
+    page = max(1, int(args.page or 1))
+    query = (args.query or "").strip()
+    sort = (args.sort or "").strip()
+    time_f = (args.time or "").strip()
+    hd = bool(args.hd)
+
+    params: dict[str, Any] = {}
+    if query:
+        params["search"] = query
+        if sort:
+            params["o"] = sort
+        if time_f:
+            params["t"] = time_f
+        if hd:
+            params["hd"] = "1"
+        if page > 1:
+            params["page"] = str(page)
+        path = f"/video/search?{urlencode(params)}"
+    else:
+        if sort:
+            params["o"] = sort
+        if time_f:
+            params["t"] = time_f
+        if hd:
+            params["hd"] = "1"
+        if page > 1:
+            params["page"] = str(page)
+        path = f"/video?{urlencode(params)}" if params else "/video"
+
+    html, _ = _fetch_html(path)
+    soup = BeautifulSoup(html, "html.parser")
+    items = _extract_cards(soup, limit=40)
+    return {
+        "ok": True,
+        "page": page,
+        "has_more": _has_next_page(soup),
+        "trending": [it["video_id"] for it in items],
+        "count": len(items),
+        "items": items,
+    }
+
+
+def cmd_random(_args: argparse.Namespace) -> dict[str, Any]:
+    html, _ = _fetch_html("/video")
+    soup = BeautifulSoup(html, "html.parser")
+    items = _extract_cards(soup, limit=40)
+    if not items:
+        raise RuntimeError("No videos found for random pick")
+    pick = random.choice(items)
+    return {
+        "ok": True,
+        "randomVideo": pick["video_id"],
+        "item": pick,
+    }
+
+
+def cmd_categories(_args: argparse.Namespace) -> dict[str, Any]:
+    cats = _get_categories_list()
+    return {
+        "ok": True,
+        "count": len(cats),
+        "categories": cats,
+    }
+
+
+def cmd_category(args: argparse.Namespace) -> dict[str, Any]:
+    name = (args.name or "").strip().lower().replace(" ", "-")
+    if not name:
+        raise ValueError("Category name is required")
+    page = max(1, int(args.page or 1))
+    sort = (args.sort or "").strip()
+
+    cats = _get_categories_list()
+    matched = next(
+        (
+            c
+            for c in cats
+            if c["slug"].lower() == name
+            or c["name"].lower().replace(" ", "-") == name
+            or str(c.get("id")) == name
+        ),
+        None,
+    )
+    if matched and matched.get("id"):
+        params: dict[str, Any] = {"c": matched["id"]}
+        if sort:
+            params["o"] = sort
+        if page > 1:
+            params["page"] = str(page)
+        path = f"/video?{urlencode(params)}"
+    elif matched and matched.get("url"):
+        path = matched["url"]
+        if page > 1:
+            sep = "&" if "?" in path else "?"
+            path = f"{path}{sep}page={page}"
+    else:
+        path = f"/video/search?search={quote(name)}"
+        if page > 1:
+            path += f"&page={page}"
+
+    html, _ = _fetch_html(path)
+    soup = BeautifulSoup(html, "html.parser")
+    items = _extract_cards(soup, limit=40)
+    return {
+        "ok": True,
+        "category": matched["name"] if matched else name,
+        "slug": matched["slug"] if matched else name,
+        "page": page,
+        "has_more": _has_next_page(soup),
+        "videos": [it["video_id"] for it in items],
+        "count": len(items),
+        "items": items,
+    }
+
+
+def cmd_studios(args: argparse.Namespace) -> dict[str, Any]:
+    page = max(1, int(args.page or 1))
+    path = f"/channels?page={page}" if page > 1 else "/channels"
+    html, _ = _fetch_html(path)
+    soup = BeautifulSoup(html, "html.parser")
+
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    # Try channel cards / wrappers first
+    for card in soup.select(".channelsWrapper, li[class*='channel'], .channelListItem, div[class*='channelCard']"):
+        a = card.select_one('a[href^="/channels/"]')
+        if not a:
+            continue
+        href = (a.get("href") or "").strip()
+        slug = href.strip("/").split("/")[-1]
+        if not slug or slug in seen:
+            continue
+        title = a.get_text(" ", strip=True) or slug.replace("-", " ").title()
+        if any(w in title.lower() for w in ("channel rank", "all channels")):
+            continue
+        seen.add(slug)
+        img = card.select_one("img")
+        thumb = ""
+        if img:
+            thumb = (img.get("data-src") or img.get("data-image") or img.get("src") or "").strip()
+        items.append({
+            "name": title,
+            "slug": slug,
+            "url": f"{PH_PRIMARY}/channels/{slug}",
+            "kind": "channel",
+            "avatar_url": thumb,
+        })
+
+    # Fallback anchor scan as in studioController.js
+    if len(items) < 10:
+        for a in soup.select('a[href^="/channels/"]'):
+            href = (a.get("href") or "").strip()
+            parts = [p for p in href.split("/") if p]
+            if len(parts) != 2 or parts[0] != "channels":
+                continue
+            slug = parts[1]
+            name = a.get_text(" ", strip=True)
+            if (
+                not name
+                or len(name) <= 2
+                or slug in seen
+                or name.isdigit()
+                or any(w in name.lower() for w in ("channel", "porn", "video", "rank"))
+            ):
+                continue
+            seen.add(slug)
+            img = a.select_one("img") or (a.parent and a.parent.select_one("img"))
+            thumb = (img.get("data-src") or img.get("src") or "") if img else ""
+            items.append({
+                "name": name,
+                "slug": slug,
+                "url": f"{PH_PRIMARY}/channels/{slug}",
+                "kind": "channel",
+                "avatar_url": thumb,
+            })
+
+    return {
+        "ok": True,
+        "page": page,
+        "has_more": _has_next_page(soup),
+        "studios": [it["name"] for it in items],
+        "count": len(items),
+        "items": items,
+    }
+
+
+def cmd_studio(args: argparse.Namespace) -> dict[str, Any]:
+    raw = (args.name or "").strip()
+    if not raw:
+        raise ValueError("Studio name is required")
+    slug = raw.rstrip("/").split("/")[-1].lower().replace(" ", "-")
+    page = max(1, int(args.page or 1))
+    path = f"/channels/{quote(slug)}/videos?page={page}" if page > 1 else f"/channels/{quote(slug)}/videos"
+    try:
+        html, _ = _fetch_html(path)
+    except Exception:
+        html, _ = _fetch_html(f"/channels/{quote(slug)}" + (f"?page={page}" if page > 1 else ""))
+
+    soup = BeautifulSoup(html, "html.parser")
+    items = _extract_cards(soup, limit=40)
+    h1 = soup.select_one(".title h1, .channelTitle h1, h1")
+    avatar = soup.select_one(".avatar img, .logo img, #getAvatar")
+    cover = soup.select_one(".cover img, #coverPictureDefault")
+
+    return {
+        "ok": True,
+        "studio": h1.get_text(strip=True) if h1 else slug,
+        "slug": slug,
+        "profile": {
+            "name": h1.get_text(strip=True) if h1 else slug,
+            "kind": "studio",
+            "url": f"{PH_PRIMARY}/channels/{slug}",
+            "avatar_url": (avatar.get("data-src") or avatar.get("src") or "") if avatar else ((cover.get("src") or "") if cover else ""),
+        },
+        "page": page,
+        "has_more": _has_next_page(soup),
+        "videos": [it["video_id"] for it in items],
+        "count": len(items),
+        "items": items,
+    }
+
+
+def cmd_pornstars(args: argparse.Namespace) -> dict[str, Any]:
+    page = max(1, int(args.page or 1))
+    path = f"/pornstars?page={page}" if page > 1 else "/pornstars"
+    html, _ = _fetch_html(path)
+    soup = BeautifulSoup(html, "html.parser")
+
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for li in soup.select(".performerCard, .pornstarCard, li.modelLi"):
+        links = li.select('a[href^="/pornstar/"], a[href^="/model/"]')
+        a = (
+            li.select_one("a.performerName")
+            or li.select_one(".pornstarName a")
+            or next((x for x in links if x.get_text(" ", strip=True) and not x.get_text(" ", strip=True).isdigit()), None)
+            or (links[0] if links else None)
+        )
+        if not a:
+            continue
+        href = (a.get("href") or "").strip()
+        slug = href.strip("/").split("/")[-1]
+        if not slug or slug in seen:
+            continue
+        name = a.get_text(" ", strip=True)
+        img = li.select_one("img")
+        if (not name or name.isdigit()) and img:
+            name = (img.get("alt") or "").strip()
+        if (not name or name.isdigit()):
+            name = (a.get("alt") or a.get("title") or slug.replace("-", " ").title()).strip()
+        if not name or name.isdigit():
+            continue
+        seen.add(slug)
+
+        avatar = ""
+        if img:
+            avatar = (img.get("data-image") or img.get("data-src") or img.get("src") or "").strip()
+        stats_el = li.select_one(".videosViewsCount, .performerVideosViews")
+        stats_txt = stats_el.get_text(" ", strip=True) if stats_el else ""
+        v_m = re.search(r"([\d,.]+[KMB]?)\s+Videos?", stats_txt, re.I)
+        vw_m = re.search(r"([\d,.]+[KMB]?)\s+Views?", stats_txt, re.I)
+
+        items.append({
+            "name": name,
+            "slug": slug,
+            "url": urljoin(PH_PRIMARY, href),
+            "kind": "model" if "/model/" in href else "pornstar",
+            "avatar_url": avatar,
+            "is_verified": bool(li.select_one(".verified-icon")),
+            "videos_count": v_m.group(1) if v_m else "",
+            "views_count": vw_m.group(1) if vw_m else "",
+        })
+
+    return {
+        "ok": True,
+        "page": page,
+        "has_more": _has_next_page(soup),
+        "topPornstars": [it["name"] for it in items],
+        "count": len(items),
+        "items": items,
+    }
+
+
+def cmd_pornstar(args: argparse.Namespace) -> dict[str, Any]:
+    raw = (args.name or "").strip()
+    if not raw:
+        raise ValueError("Pornstar name or slug is required")
+    kind = "model" if "/model/" in raw else "pornstar"
+    slug = raw.rstrip("/").split("/")[-1].lower().replace(" ", "-")
+    page = max(1, int(args.page or 1))
+
+    html = ""
+    final_u = ""
+    tried_paths = [
+        f"/{kind}/{quote(slug)}/videos?page={page}" if page > 1 else f"/{kind}/{quote(slug)}/videos",
+        f"/{kind}/{quote(slug)}" + (f"?page={page}" if page > 1 else ""),
+        f"/model/{quote(slug)}/videos?page={page}" if page > 1 else f"/model/{quote(slug)}/videos",
+        f"/model/{quote(slug)}" + (f"?page={page}" if page > 1 else ""),
+    ]
+    for p in tried_paths:
+        try:
+            cand_html, cand_url = _fetch_html(p)
+            cand_soup = BeautifulSoup(cand_html, "html.parser")
+            canon = (cand_soup.select_one('link[rel="canonical"]') or {}).get("href", "")
+            cand_h1 = cand_soup.select_one(".nameSubscribe h1, .name h1, .title h1, h1")
+            cand_h1_txt = cand_h1.get_text(" ", strip=True).lower() if cand_h1 else ""
+            # Pornhub redirects missing /pornstar/<slug> URLs back to /pornstars directory
+            if "top trending pornstars" in cand_h1_txt or canon.rstrip("/").endswith("/pornstars"):
+                continue
+            if slug in cand_url.lower() or slug in canon.lower() or slug.replace("-", " ") in cand_h1_txt:
+                html = cand_html
+                final_u = canon or cand_url
+                if "/model/" in final_u or "/model/" in p:
+                    kind = "model"
+                else:
+                    kind = "pornstar"
+                break
+        except Exception:
+            continue
+
+    if not html:
+        raise RuntimeError(f"Profile '{slug}' not found")
+
+    soup = BeautifulSoup(html, "html.parser")
+    items = _extract_cards(soup, limit=40)
+    h1 = soup.select_one(".nameSubscribe h1, .name h1, .title h1, h1")
+    avatar = soup.select_one("img#getAvatar, .avatar img, .profileUserThumb img")
+
+    return {
+        "ok": True,
+        "pornstar": h1.get_text(strip=True) if h1 else slug,
+        "slug": slug,
+        "profile": {
+            "name": h1.get_text(strip=True) if h1 else slug,
+            "kind": kind,
+            "url": final_u or f"{PH_PRIMARY}/{kind}/{slug}",
+            "avatar_url": (avatar.get("data-src") or avatar.get("src") or "") if avatar else "",
+        },
+        "page": page,
+        "has_more": _has_next_page(soup),
+        "results": [it["video_id"] for it in items],
+        "count": len(items),
+        "items": items,
+    }
+
+
+def cmd_video(args: argparse.Namespace) -> dict[str, Any]:
+    raw_id = (args.id or "").strip()
+    if "viewkey=" in raw_id:
+        m = re.search(r"viewkey=([^&]+)", raw_id)
+        video_id = m.group(1) if m else raw_id
+    else:
+        video_id = raw_id
+    if not video_id:
+        raise ValueError("Video ID is required")
+
+    url = f"{PH_PRIMARY}/view_video.php?viewkey={quote(video_id)}"
+    html, _ = _fetch_html(f"/view_video.php?viewkey={quote(video_id)}")
+    soup = BeautifulSoup(html, "html.parser")
+
+    flashvars: dict[str, Any] = {}
+    fv_m = re.search(r"var\s+flashvars_\d+\s*=\s*(\{)", html)
+    if fv_m:
+        try:
+            decoded, _ = json.JSONDecoder().raw_decode(html, fv_m.start(1))
+            if isinstance(decoded, dict):
+                flashvars = decoded
+        except Exception:
+            flashvars = {}
+    if not flashvars:
+        md_m = re.search(r'"mediaDefinitions"\s*:\s*(\[)', html)
+        if md_m:
+            try:
+                decoded_md, _ = json.JSONDecoder().raw_decode(html, md_m.start(1))
+                if isinstance(decoded_md, list):
+                    flashvars["mediaDefinitions"] = decoded_md
+            except Exception:
+                pass
+
+    title = (
+        flashvars.get("video_title")
+        or (soup.select_one('meta[property="og:title"]') or {}).get("content")
+        or (soup.select_one("h1.title span, h1") and soup.select_one("h1.title span, h1").get_text(strip=True))
+        or f"Video ({video_id})"
+    )
+    title = html_lib.unescape(str(title).strip())
+
+    thumbnail = (
+        flashvars.get("image_url")
+        or (soup.select_one('meta[property="og:image"]') or {}).get("content")
+        or ""
+    )
+
+    dur_sec = flashvars.get("video_duration")
+    length_str = ""
+    if isinstance(dur_sec, (int, float)) and dur_sec > 0:
+        d_i = int(dur_sec)
+        mins, rem = divmod(d_i, 60)
+        hrs, mins = divmod(mins, 60)
+        length_str = f"{hrs}:{mins:02d}:{rem:02d}" if hrs else f"{mins}:{rem:02d}"
+    if not length_str:
+        dur_el = soup.select_one(".video-info-row .duration, .duration")
+        length_str = dur_el.get_text(strip=True) if dur_el else ""
+
+    media_defs = flashvars.get("mediaDefinitions") or []
+    hls_streams: list[dict[str, Any]] = []
+    mp4_streams: list[dict[str, Any]] = []
+    for d in media_defs:
+        if not isinstance(d, dict) or not d.get("videoUrl"):
+            continue
+        fmt = str(d.get("format") or "").lower()
+        q = str(d.get("quality") or d.get("height") or "").strip()
+        q_num = int(re.sub(r"\D", "", q) or 0) if isinstance(q, str) else 0
+        entry = {
+            "quality": f"{q}p" if q and not q.endswith("p") and q.isdigit() else (q or "Auto"),
+            "quality_num": q_num,
+            "format": fmt,
+            "url": str(d["videoUrl"]),
+        }
+        if fmt == "hls":
+            hls_streams.append(entry)
+        elif fmt == "mp4":
+            mp4_streams.append(entry)
+
+    hls_streams.sort(key=lambda x: x["quality_num"], reverse=True)
+    mp4_streams.sort(key=lambda x: x["quality_num"], reverse=True)
+
+    # Fetch videoUrl JSON if media_urls contains a Pornhub JSON endpoint (format=mp4 sometimes returns a JSON URL)
+    media_urls = hls_streams + mp4_streams
+
+    views_el = soup.select_one(".views .count")
+    rating_el = soup.select_one(".votesUp .count, .ratingInfo .percent")
+    author_el = soup.select_one(".usernameBadgesWrapper a, .video-detailed-info .usernameWrap a")
+    uploader = None
+    if author_el:
+        a_href = (author_el.get("href") or "").strip()
+        a_name = author_el.get_text(strip=True)
+        if a_name:
+            uploader = {
+                "name": a_name,
+                "url": urljoin(PH_PRIMARY, a_href),
+                "slug": a_href.rstrip("/").split("/")[-1],
+                "kind": "channel" if "/channels/" in a_href else ("pornstar" if "/pornstar/" in a_href else "model"),
+            }
+
+    pornstars = []
+    for pa in soup.select(".pornstarsWrapper a.pstar-list-btn"):
+        phref = (pa.get("href") or "").strip()
+        pname = pa.get_text(strip=True)
+        if pname and "/pornstar/" in phref:
+            pornstars.append({
+                "name": pname,
+                "slug": phref.rstrip("/").split("/")[-1],
+                "url": urljoin(PH_PRIMARY, phref),
+                "kind": "pornstar",
+            })
+
+    categories = []
+    for ca in soup.select(".categoriesWrapper a"):
+        chref = (ca.get("href") or "").strip()
+        cname = ca.get_text(strip=True)
+        if cname and not cname.startswith("+"):
+            categories.append({
+                "name": cname,
+                "slug": re.sub(r"[^a-z0-9]+", "-", cname.lower()).strip("-"),
+                "url": urljoin(PH_PRIMARY, chref),
+            })
+
+    tags = [ta.get_text(strip=True) for ta in soup.select(".tagsWrapper a") if ta.get_text(strip=True)]
+    related = _extract_cards(soup, limit=16)
+    related = [r for r in related if r["video_id"] != video_id][:12]
+
+    best_hls = hls_streams[0]["url"] if hls_streams else ""
+
+    return {
+        "ok": True,
+        "video_id": video_id,
+        "title": title,
+        "url": url,
+        "embed_url": f"{PH_PRIMARY}/embed/{video_id}",
+        "length": length_str or "Unknown",
+        "duration": int(dur_sec) if isinstance(dur_sec, (int, float)) else None,
+        "thumbnail": thumbnail,
+        "views": views_el.get_text(strip=True) if views_el else "",
+        "rating": rating_el.get_text(strip=True) if rating_el else "",
+        "uploader": uploader,
+        "pornstars": pornstars,
+        "categories": categories,
+        "tags": tags,
+        "m3u8_url": best_hls,
+        "media_urls": media_urls,
+        "related": related,
+    }
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Pornhub JSON bridge (p-api)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_tr = sub.add_parser("trending")
+    p_tr.add_argument("--query", default="")
+    p_tr.add_argument("--sort", default="")
+    p_tr.add_argument("--time", default="")
+    p_tr.add_argument("--hd", action="store_true")
+    p_tr.add_argument("--page", type=int, default=1)
+
+    sub.add_parser("random")
+    sub.add_parser("categories")
+
+    p_cat = sub.add_parser("category")
+    p_cat.add_argument("--name", required=True)
+    p_cat.add_argument("--sort", default="")
+    p_cat.add_argument("--page", type=int, default=1)
+
+    p_sts = sub.add_parser("studios")
+    p_sts.add_argument("--page", type=int, default=1)
+
+    p_st = sub.add_parser("studio")
+    p_st.add_argument("--name", required=True)
+    p_st.add_argument("--page", type=int, default=1)
+
+    p_pss = sub.add_parser("pornstars")
+    p_pss.add_argument("--page", type=int, default=1)
+
+    p_ps = sub.add_parser("pornstar")
+    p_ps.add_argument("--name", required=True)
+    p_ps.add_argument("--page", type=int, default=1)
+
+    p_vid = sub.add_parser("video")
+    p_vid.add_argument("--id", required=True)
+
+    return parser
+
+
+def main() -> None:
+    parser = _build_parser()
+    args = parser.parse_args()
+    try:
+        dispatch = {
+            "trending": cmd_trending,
+            "random": cmd_random,
+            "categories": cmd_categories,
+            "category": cmd_category,
+            "studios": cmd_studios,
+            "studio": cmd_studio,
+            "pornstars": cmd_pornstars,
+            "pornstar": cmd_pornstar,
+            "video": cmd_video,
+        }
+        payload = dispatch[args.cmd](args)
+        print(json.dumps(payload, ensure_ascii=False))
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
