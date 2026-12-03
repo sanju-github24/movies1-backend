@@ -300,7 +300,7 @@ export async function moviboxDubs({ tmdb, title, year = 0, type = '', forceRefre
         } catch {
           if (!versions.length) versions = [{ subjectId: keys.subjectId, detailPath: keys.detailPath, language: 'Original', code: '', original: true }];
         }
-      } else if (dubsExpired) {
+      } else if (dubsExpired && doc.status !== 'pinned') {
         // Already have dubs in DB: serve immediately without waiting, refresh silently in background.
         singleFlight(`mb:dubs:bg:${keys.subjectId}`, async () => {
           const fresh = await fetchDetailDubs({ subjectId: keys.subjectId, detailPath: keys.detailPath });

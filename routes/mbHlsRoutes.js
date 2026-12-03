@@ -244,11 +244,20 @@ async function findVersions({ tmdb, title, year, type, forceRefresh = false }) {
     const doc = await getMapping({ tmdbId: tmdb, title, year, type, provider: 'moviebox' });
     if (doc) {
         if (!forceRefresh && doc.status === 'negative') return null;
+        const dubs = doc.keys?.dubs || [];
         if (doc.status === 'pinned') {
+            if (!forceRefresh && dubs.length) {
+                return {
+                    title: doc.matchedTitle || title,
+                    versions: dubs.map((d) => ({ subjectId: String(d.subjectId), language: d.language || '', code: d.code || '', original: !!d.original })),
+                    cached: true,
+                    pinned: true,
+                    lastSuccessAt: doc.lastSuccessAt || null,
+                };
+            }
             const mb = await moviboxDubs({ tmdb, title: doc.matchedTitle || title, year: doc.matchedYear || year, type, forceRefresh });
             return mb && !mb.negative ? mb : null;
         }
-        const dubs = doc.keys?.dubs || [];
         if (!forceRefresh && dubs.length) {
             // Serve saved dubs immediately from DB without re-searching every time.
             // If dubsCheckedAt is old (>7d), refresh dubs in the background without blocking playback.
