@@ -34,6 +34,10 @@ import express from 'express';
 import crypto from 'crypto';
 import { moviboxDubs } from './moviboxRoutes.js';
 import { getMovieboxSkipShort, registerAnchorConfigCacheClearer } from './anchorServerRoutes.js';
+import {
+    getMapping, saveMapping, reportMappingSuccess, reportMappingFailure,
+    singleFlight, isCircuitOpen,
+} from '../utils/providerCache.js';
 import { TMDB_API_KEY } from './tmdbRoutes.js';
 
 const router = express.Router();
@@ -230,25 +234,65 @@ async function tmdbOriginal(type, tmdb) {
     return name;
 }
 
-/* The title and its language versions, found exactly as AnchorMB finds them
-   — its lookup (m3u8-player's /api/movibox, on Vercel) — so the two servers
-   never disagree about which film it is or which dubs it has. Our own lookup
-   stands in when that one does not answer. */
+/* The title and its language versions: check our L1/MongoDB ProviderMapping
+   first so already-seen titles skip the external Mumbai lookup entirely.
+   On a miss, ask ANCHOR_MB (Vercel Mumbai) or moviboxDubs and save the
+   resolved keys into MongoDB for instant recovery next time. */
 const ANCHOR_MB = process.env.ANCHOR_MB_LOOKUP || 'https://m3u8-player-orcin.vercel.app/api/movibox';
+const DUBS_TTL_MS = 48 * 3600_000;
 async function findVersions({ tmdb, title, year, type }) {
-    if (tmdb) {
+    const doc = await getMapping({ tmdbId: tmdb, title, year, type, provider: 'moviebox' });
+    if (doc) {
+        if (doc.status === 'negative') return null;
+        const dubs = doc.keys?.dubs || [];
+        const freshDubs = dubs.length && doc.dubsCheckedAt && (Date.now() - new Date(doc.dubsCheckedAt).getTime() <= DUBS_TTL_MS);
+        if (freshDubs) {
+            return {
+                title: doc.matchedTitle || title,
+                versions: dubs.map((d) => ({ subjectId: String(d.subjectId), language: d.language || '', code: d.code || '', original: !!d.original })),
+                cached: true,
+                lastSuccessAt: doc.lastSuccessAt || null,
+            };
+        }
+    }
+    if (tmdb && !isCircuitOpen('moviebox')) {
         try {
             const r = await fetch(`${ANCHOR_MB}?tmdb=${tmdb}&type=${type}`, { signal: AbortSignal.timeout(25000) });
-            if (r.status === 404) return null;   // it has looked and MoviBox has no such title
+            if (r.status === 404) {
+                await reportMappingFailure({ tmdbId: tmdb, title, year, type, provider: 'moviebox', reason: '404 from lookup', definitive: true });
+                return null;
+            }
             if (r.ok) {
                 const d = await r.json();
                 if (Array.isArray(d.languages) && d.languages.length) {
-                    return { title: d.title, versions: d.languages.map((l) => ({ subjectId: String(l.subjectId), language: l.language || '', code: l.code || '', original: !!l.original })) };
+                    const versions = d.languages.map((l) => {
+                        let detailPath = '';
+                        try { detailPath = new URL(l.url).pathname.replace(/^\/movies\//, ''); } catch {}
+                        return { subjectId: String(l.subjectId), detailPath, language: l.language || '', code: l.code || '', original: !!l.original };
+                    });
+                    const lead = versions.find((v) => v.original) || versions[0];
+                    await saveMapping({
+                        tmdbId: tmdb,
+                        title: d.title || title,
+                        year: d.year || year || null,
+                        type,
+                        provider: 'moviebox',
+                        keys: { subjectId: lead.subjectId, detailPath: lead.detailPath, dubs: versions },
+                        matchedTitle: d.title || title,
+                        matchedYear: d.year || year || null,
+                        matchScore: 1,
+                        source: 'search',
+                        status: 'ok',
+                        dubsChecked: true,
+                    });
+                    return { title: d.title, versions, cached: false, lastSuccessAt: null };
                 }
             }
         } catch { /* fall back */ }
     }
-    return moviboxDubs({ tmdb, title, year, type });
+    const mb = await moviboxDubs({ tmdb, title, year, type });
+    if (!mb || mb.negative) return null;
+    return mb;
 }
 
 const streams = new Map();   // key → { at, expMs, members: [{ name, code, base, q, mpd }] }
@@ -267,7 +311,7 @@ async function mapLimit(list, n, fn) {
 
 async function buildTitle({ tmdb, title, year, type, se, ep, skipShort = false }) {
     const [dubs, origName] = await Promise.all([findVersions({ tmdb, title, year, type }), tmdbOriginal(type, tmdb)]);
-    if (!dubs) return { streams: [], mp4: [] };
+    if (!dubs) return { streams: [], mp4: [], cached: false };
     // A subtitled copy ("Arabic sub") has the original's audio: nothing to add.
     const versions = dubs.versions.filter((v) => !/\bsub\b/i.test(v.language));
     const mp4 = [];   // { name, code, resolution, url } — every version's, the player picks
@@ -307,7 +351,33 @@ async function buildTitle({ tmdb, title, year, type, se, ep, skipShort = false }
     const mp4s = mp4.sort((a, b) => Number(b.original) - Number(a.original) || b.resolution - a.resolution)
         .filter((x) => { const k = `${x.name}|${x.resolution}`; if (seenMp4.has(k)) return false; seenMp4.add(k); return true; })
         .map(({ original, subjectId, ...x }) => ({ ...x, inStream: out.some((st) => st.languages.some((l) => l.name === x.name)) }));
-    return { title: dubs.title, streams: out, mp4: mp4s, expMs: Math.min(...ok.map((m) => m.f.expMs), Date.now() + 6 * 3600e3) };
+    if (out.length || mp4s.length) {
+        reportMappingSuccess({ tmdbId: tmdb, title: dubs.title || title, year, type, provider: 'moviebox' }).catch(() => {});
+    }
+    return {
+        title: dubs.title,
+        streams: out,
+        mp4: mp4s,
+        cached: !!dubs.cached,
+        lastSuccessAt: dubs.lastSuccessAt || null,
+        expMs: Math.min(...ok.map((m) => m.f.expMs), Date.now() + 6 * 3600e3),
+    };
+}
+
+export async function resolveMbHlsTitle({ tmdb = '', title = '', year = 0, type = 'movie', se = '', ep = '' }) {
+    const skipShort = await getMovieboxSkipShort();
+    const k = `${tmdb || String(title).toLowerCase()}|${year || ''}|${type}|${se}|${ep}|skip=${skipShort ? 1 : 0}`;
+    const hit = titles.get(k);
+    if (hit && Date.now() < hit.expMs - 3600e3 && Date.now() - hit.at < 12 * 3600e3
+        && hit.value.streams.every((s) => streams.has(s.url.split('/')[3]))) {
+        return hit.value;
+    }
+    return singleFlight(`mbhls:${k}`, async () => {
+        const value = await buildTitle({ tmdb, title, year: Number(year) || 0, type, se, ep, skipShort });
+        titles.set(k, { at: Date.now(), expMs: value.expMs || Date.now() + 3600e3, value });
+        if (titles.size > 1000) titles.delete(titles.keys().next().value);
+        return value;
+    });
 }
 
 router.get('/title', async (req, res) => {
@@ -317,16 +387,8 @@ router.get('/title', async (req, res) => {
     const tmdb = /^\d{1,9}$/.test(String(req.query.tmdb || '')) ? String(req.query.tmdb) : '';
     const title = String(req.query.title || '').slice(0, 200);
     if (!tmdb && !title) return res.status(400).json({ error: 'tmdb or title is required', streams: [] });
-    const skipShort = await getMovieboxSkipShort();
-    const k = `${tmdb || title.toLowerCase()}|${req.query.year || ''}|${type}|${se}|${ep}|skip=${skipShort ? 1 : 0}`;
-    const hit = titles.get(k);
-    // Kept while the signatures hold (less an hour), and while its streams are still here.
-    if (hit && Date.now() < hit.expMs - 3600e3 && Date.now() - hit.at < 12 * 3600e3
-        && hit.value.streams.every((s) => streams.has(s.url.split('/')[3]))) return res.json(hit.value);
     try {
-        const value = await buildTitle({ tmdb, title, year: Number(req.query.year) || 0, type, se, ep, skipShort });
-        titles.set(k, { at: Date.now(), expMs: value.expMs || Date.now() + 3600e3, value });
-        if (titles.size > 1000) titles.delete(titles.keys().next().value);
+        const value = await resolveMbHlsTitle({ tmdb, title, year: Number(req.query.year) || 0, type, se, ep });
         res.json(value);
     } catch (e) {
         res.status(502).json({ error: `MoviBox is not answering: ${e.message}`, streams: [] });

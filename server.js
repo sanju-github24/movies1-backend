@@ -36,11 +36,11 @@ import radioRouter from './routes/radioRoutes.js';
 import trendingRouter from './routes/trendingRoutes.js';
 import { events as cricfyEvents } from './controllers/cricfyController.js';
 import { resolve as netmirrorResolve } from './controllers/netmirrorController.js';
-import { resolve as castleResolve } from './controllers/castleController.js';
+import { resolve as castleResolve, revalidateCastleDoc } from './controllers/castleController.js';
 import bollyflixRouter from './routes/bollyflixRoutes.js';
 import hdhubRouter from './routes/hdhubRoutes.js';
 import freshRouter, { freshItems } from './routes/freshRoutes.js';
-import moviboxRouter from './routes/moviboxRoutes.js';
+import moviboxRouter, { revalidateMovieboxDoc } from './routes/moviboxRoutes.js';
 import india4moviesRouter from './routes/india4moviesRoutes.js';
 import skipRouter from './routes/skipRoutes.js';
 import subsRouter from './routes/subsRoutes.js';
@@ -50,6 +50,8 @@ import mbHlsRouter from './routes/mbHlsRoutes.js';
 import serverOrderRouter from './routes/serverOrderRoutes.js';
 import siteDomainRouter from './routes/siteDomainRoutes.js';
 import anchorServerRouter from './routes/anchorServerRoutes.js';
+import providerMappingRouter, { anchorSignalRouter } from './routes/providerMappingRoutes.js';
+import { prewarmMappings, runRevalidateSweep } from './utils/providerCache.js';
 import iptvRouter from './routes/iptvRoutes.js';
 import tblastersRouter from './routes/tblastersRoutes.js';
 import analyticsRouter from './routes/analyticsRoutes.js';
@@ -931,6 +933,9 @@ app.use('/api/mbhls', mbHlsRouter);           // MoviBox as one multi-audio HLS,
 app.use('/api/server-order', serverOrderRouter); // a title's server order, arranged by the admin
 app.use('/api/site-domains', siteDomainRouter); // 1TamilMV / HDHub4u / India4Movies domains, changed by the admin
 app.use('/api/anchor-servers', anchorServerRouter); // AnchorHD player source order, changed by the admin
+app.use('/api/anchor', anchorSignalRouter);         // warm + player feedback signals for AnchorHD
+app.use('/api/provider-mappings', providerMappingRouter); // admin inspection & pinned MovieBox/Castle overrides
+app.get('/health', (_req, res) => res.json({ ok: true, uptime: Math.round(process.uptime()) }));
 app.use('/api/analytics', analyticsRouter);
 app.use('/api/qr-login', qrLoginRouter);       // scan to sign in: a signed-in phone approves a new browser
 app.use('/api/iptv', iptvRouter);                // open IPTV channels from the darkbyteprojects feed (no DRM)
@@ -5157,4 +5162,10 @@ app.get('/api/sports/live-check', async (req, res) => {
 app.listen(port, () => {
   console.log(`🚀 Server running on port ${port}`);
   console.log(`🎬 FilmiBeat RSS proxy → http://localhost:${port}/api/rss?feed=all`);
+  // Prewarm recent/popular MovieBox & Castle mappings into L1 on boot
+  prewarmMappings(500).catch(() => {});
+  // Periodic background sweep for stale or old (>14d) mappings
+  setInterval(() => {
+    runRevalidateSweep({ moviebox: revalidateMovieboxDoc, castle: revalidateCastleDoc }).catch(() => {});
+  }, 6 * 3600_000).unref?.();
 });

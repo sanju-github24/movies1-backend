@@ -17,6 +17,12 @@
 // plays with no account) there is no sign. We call as a guest.
 import crypto from 'crypto';
 import axios from 'axios';
+import {
+  getMapping, saveMapping, updateMappingKeys, reportMappingFailure, reportMappingSuccess,
+  needsRevalidation, singleFlight, makeLookupKey, isTransientError,
+  isCircuitOpen, recordTransientFailure, recordTransientSuccess,
+  getCachedStream, setCachedStream,
+} from '../utils/providerCache.js';
 
 // The app rotates through a pool of API hosts (ServerConfig domain list) and
 // picks a live one; they change over time. We try them in order and remember
@@ -273,15 +279,24 @@ function bestMatch(hits, title, year, type) {
     if (year && h.year && Math.abs(h.year - year) <= 1) score += 15;   // tiebreaker, not a gate
     if (score > bestScore) { bestScore = score; best = h; }
   }
-  return bestScore >= 40 ? best : null;
+  return bestScore >= 40 ? { ...best, score: bestScore } : null;
 }
 
 // ---- 2. detail -> episodes / languages / resolutions -----------------------
 async function detail(movieId) {
+  const cached = getCachedStream(`castle:det:${movieId}`);
+  if (cached) return cached;
   const resp = await callPool('get', '/film-api/v2.1.2/movie', {
     params: { movieId, clientType: CLIENT_TYPE, packageName: PKG },
   });
-  return resp.data || null;
+  if (resp && resp.code && resp.code !== 200 && /exist|not found|404/i.test(String(resp.msg || ''))) {
+    const err = new Error(resp.msg || 'Movie not found');
+    err.definitive = true;
+    throw err;
+  }
+  const d = resp.data || null;
+  if (d) setCachedStream(`castle:det:${movieId}`, d, 20 * 60_000);
+  return d;
 }
 
 // ---- 3. getVideo -> the m3u8 URL -------------------------------------------
@@ -397,44 +412,152 @@ function seasonMovieId(det, season) {
   return s && s.movieId ? String(s.movieId) : null;
 }
 
-// GET /api/castle/resolve?title=418&year=2026[&lang=1018][&movieId=...]
-//   series: add &season=1&episode=3
-// Returns { ok, title, movieId, languages, servers:[{label,url,kind:'hls'}] }.
-export const resolve = async (req, res) => {
-  try {
-    const { title, year, movieId: mid, lang, season, episode, type } = req.query;
-    const contentType = type === 'tv' ? 'tv' : type === 'movie' ? 'movie' : null;
-    const seasonN = season != null && season !== '' ? Number(season) : null;
-    const episodeN = episode != null && episode !== '' ? Number(episode) : null;
-    let movieId = mid ? String(mid).replace(/[^0-9]/g, '') : '';
+// Extract earliest URL expiry timestamp (ms) from Castle's signed URLs (auth_key / exp), else default 12 min
+function castleStreamTtlMs(urls) {
+  const now = Date.now();
+  let minExp = now + 12 * 60_000;
+  for (const u of urls) {
+    try {
+      const parsed = new URL(u);
+      const expParam = Number(parsed.searchParams.get('exp') || parsed.searchParams.get('expire') || 0);
+      if (expParam > 1e9) {
+        const expMs = expParam * 1000 - 180_000; // 3-min safety margin
+        if (expMs < minExp) minExp = expMs;
+      }
+      const ak = parsed.searchParams.get('auth_key') || '';
+      const ts = Number(ak.split('-')[0] || 0);
+      if (ts > 1e9) {
+        // Castle auth_key timestamps are typically valid ~15-30m
+        const expMs = ts * 1000 + 12 * 60_000;
+        if (expMs < minExp) minExp = expMs;
+      }
+    } catch { /* ignore */ }
+  }
+  return Math.max(60_000, minExp - now);
+}
+
+export async function resolveCastle({
+  tmdbId = '', title = '', year = null, type = '', season = null, episode = null,
+  movieId: explicitMid = '', lang = '', forceRefresh = false,
+}) {
+  const contentType = type === 'tv' ? 'tv' : type === 'movie' ? 'movie' : null;
+  const kType = contentType || 'movie';
+  const yearNum = year ? Number(year) : null;
+  const seasonN = season != null && season !== '' ? Number(season) : null;
+  const episodeN = episode != null && episode !== '' ? Number(episode) : null;
+  let movieId = explicitMid ? String(explicitMid).replace(/[^0-9]/g, '') : '';
+
+  const lookupKey = makeLookupKey({ tmdbId, title, year: yearNum || 0, type: kType });
+  const streamKey = `castle:res:${movieId || lookupKey}:${seasonN ?? ''}:${episodeN ?? ''}:${lang || ''}`;
+  if (!forceRefresh) {
+    const streamHit = getCachedStream(streamKey);
+    if (streamHit) return streamHit;
+  }
+
+  return singleFlight(`castle:flight:${streamKey}`, async () => {
+    let fromCache = false;
+    let isPinned = false;
+    let mappingDoc = null;
 
     if (!movieId) {
-      if (!title) return res.status(400).json({ error: 'title or movieId required' });
-      const hits = await search(title);
-      const m = bestMatch(hits, title, year ? Number(year) : null, contentType);
-      if (!m) return res.json({ ok: false, reason: 'no match', candidates: hits.slice(0, 5) });
-      movieId = m.movieId;
+      if (!title && !tmdbId) throw new Error('title or movieId required');
+      if (!forceRefresh) {
+        mappingDoc = await getMapping({ tmdbId, title, year: yearNum || 0, type: kType, provider: 'castle' });
+        if (mappingDoc) {
+          if (mappingDoc.status === 'negative') {
+            return { ok: false, reason: 'cached negative', negative: true, servers: [] };
+          }
+          isPinned = mappingDoc.status === 'pinned';
+          const seasonHit = seasonN != null ? mappingDoc.keys?.seasonMovieIds?.[String(seasonN)] : '';
+          movieId = String(seasonHit || mappingDoc.keys?.movieId || '');
+          if (movieId) fromCache = true;
+          if (needsRevalidation(mappingDoc) && title) {
+            singleFlight(`castle:reval:${lookupKey}`, async () => {
+              const hits = await search(title).catch(() => []);
+              const m = bestMatch(hits, title, yearNum, contentType);
+              if (m?.movieId) {
+                await saveMapping({
+                  tmdbId: tmdbId || null, title, year: yearNum, type: kType, provider: 'castle',
+                  keys: { movieId: m.movieId, seasonMovieIds: mappingDoc.keys?.seasonMovieIds || {} },
+                  matchedTitle: m.title, matchedYear: m.year, matchScore: Math.min(1, (m.score || 85) / 100),
+                  source: 'search', status: 'ok',
+                });
+              }
+            });
+          }
+        }
+      }
+
+      if (!movieId) {
+        if (isCircuitOpen('castle')) throw new Error('Castle circuit open');
+        if (!title) return { ok: false, reason: 'no match', servers: [] };
+        try {
+          const hits = await singleFlight(`castle:search:${lookupKey}`, () => search(title));
+          recordTransientSuccess('castle');
+          const m = bestMatch(hits, title, yearNum, contentType);
+          if (!m) {
+            await reportMappingFailure({ tmdbId, title, year: yearNum || 0, type: kType, provider: 'castle', reason: 'no match', definitive: true });
+            return { ok: false, reason: 'no match', candidates: hits.slice(0, 5), servers: [] };
+          }
+          movieId = m.movieId;
+          mappingDoc = await saveMapping({
+            tmdbId: tmdbId || null,
+            title,
+            year: yearNum,
+            type: kType,
+            provider: 'castle',
+            keys: { movieId, seasonMovieIds: {} },
+            matchedTitle: m.title || title,
+            matchedYear: m.year || yearNum,
+            matchScore: Math.min(1, (m.score || 85) / 100),
+            source: 'search',
+            status: 'ok',
+          });
+        } catch (err) {
+          if (isTransientError(err)) recordTransientFailure('castle');
+          throw err;
+        }
+      }
     }
 
-    let det = await detail(movieId);
-    if (!det) return res.status(502).json({ error: 'detail failed', movieId });
+    let det = null;
+    try {
+      det = await detail(movieId);
+      recordTransientSuccess('castle');
+    } catch (err) {
+      if (fromCache && !isPinned && err.definitive && title) {
+        await reportMappingFailure({ tmdbId, title, year: yearNum || 0, type: kType, provider: 'castle', reason: err.message, definitive: true });
+        return resolveCastle({ tmdbId, title, year: yearNum, type: kType, season: seasonN, episode: episodeN, lang, forceRefresh: true });
+      }
+      if (isTransientError(err)) recordTransientFailure('castle');
+      throw err;
+    }
 
-    // Series: hop to the requested season's own movieId when it isn't this one.
+    if (!det) {
+      if (fromCache && !isPinned && title) {
+        await reportMappingFailure({ tmdbId, title, year: yearNum || 0, type: kType, provider: 'castle', reason: 'detail empty', definitive: true });
+        return resolveCastle({ tmdbId, title, year: yearNum, type: kType, season: seasonN, episode: episodeN, lang, forceRefresh: true });
+      }
+      return { ok: false, reason: 'detail failed', movieId, servers: [] };
+    }
+
+    // Series: hop to the requested season's own movieId when it isn't this one, and cache it.
     if (seasonN != null) {
       const smid = seasonMovieId(det, seasonN);
       if (smid && smid !== movieId) {
-        const sdet = await detail(smid);
-        if (sdet) { det = sdet; movieId = smid; }
+        const sdet = await detail(smid).catch(() => null);
+        if (sdet) {
+          det = sdet;
+          movieId = smid;
+          const seasons = { ...(mappingDoc?.keys?.seasonMovieIds || {}), [String(seasonN)]: smid };
+          updateMappingKeys({ tmdbId, title, year: yearNum || 0, type: kType, provider: 'castle', patchKeys: { seasonMovieIds: seasons } }).catch(() => {});
+        }
       }
     }
 
     const tgt = playTargets(det, episodeN);
-    if (!tgt) return res.json({ ok: false, reason: 'no episode', movieId, title: det.title });
+    if (!tgt) return { ok: false, reason: 'no episode', movieId, title: det.title, servers: [] };
 
-    // Free resolutions LOWEST first — Castle streams are single-quality (no ABR),
-    // so starting on 480p plays smoothly and the player's quality menu offers the
-    // bigger one. A premiumProPermission tier (1080p) is VIP-only (always denied),
-    // so it's dropped. Offer up to two (e.g. 480p + 720p).
     const free = tgt.res.filter((r) => !r.premium).sort((a, b) => (a.resolution || 0) - (b.resolution || 0));
     const picks = (free.length ? free : [{ resolution: 1, label: 'SD 480P' }]).slice(0, 2);
     const qualityOf = (r) => {
@@ -442,13 +565,10 @@ export const resolve = async (req, res) => {
       return m ? `${m[1]}p` : (r.resolution >= 3 ? '1080p' : r.resolution === 2 ? '720p' : '480p');
     };
 
-    // Languages, the default/first one first (so playback starts on it).
     const all = lang ? tgt.langs.filter((l) => String(l.id) === String(lang)) : tgt.langs;
     const ordered = [...(all || [])].sort((a, b) => (b.isDefault ? 1 : 0) - (a.isDefault ? 1 : 0));
     const langList = (ordered.length ? ordered : [{ id: undefined, name: '', code: '' }]).slice(0, 8);
 
-    // Resolve every (language × resolution) in parallel so the resolve stays fast,
-    // then order them: per language, low quality first; default language first.
     const jobs = [];
     for (const l of langList) for (const p of picks) jobs.push({ l, p });
     const got = await Promise.all(jobs.map(async ({ l, p }) => {
@@ -457,12 +577,6 @@ export const resolve = async (req, res) => {
       return u ? { label: l.name || det.firstLanguage || 'HD', lang: l.code || '', quality: qualityOf(p), url: u } : null;
     }));
 
-    // getVideo2 signs a fresh URL (rotating host + auth_key) each call, so the
-    // same file only matches on its path. Dedup by path + quality so we don't
-    // list one stream twice, but keep genuinely different languages/qualities.
-    // The path (hash/resolution/index) identifies a stream; host + auth_key vary
-    // per call. Different languages differ by index, different qualities by the
-    // resolution folder, so the plain path is the right dedup key.
     const contentPath = (u) => { try { return new URL(u).pathname; } catch { return u; } };
     const servers = [];
     const seen = new Set();
@@ -473,24 +587,57 @@ export const resolve = async (req, res) => {
       seen.add(key);
       servers.push({ ...s, kind: 'hls' });
     }
-    // Every language collapsed to one stream → single-audio title; label it
-    // neutrally so the player doesn't claim a language it may not be.
     const distinctLangs = new Set(servers.map((s) => s.label)).size;
     if (distinctLangs <= 1 && langList.length > 1) {
       for (const s of servers) s.label = det.firstLanguage || 'Castle';
     }
 
-    res.set('Cache-Control', 'no-store'); // auth_key/expire URLs are short-lived
-    res.json({
+    const result = {
       ok: servers.length > 0,
       movieId,
       title: det.title,
       languages: tgt.langs,
       servers,
+      cached: fromCache,
+      lastSuccessAt: mappingDoc?.lastSuccessAt || null,
+    };
+
+    if (servers.length > 0) {
+      reportMappingSuccess({ tmdbId, title: title || det.title, year: yearNum || 0, type: kType, provider: 'castle' }).catch(() => {});
+      setCachedStream(streamKey, result, castleStreamTtlMs(servers.map((s) => s.url)));
+    }
+    return result;
+  });
+}
+
+export async function revalidateCastleDoc(doc) {
+  if (!doc || doc.status === 'pinned' || !doc.matchedTitle) return;
+  const hits = await search(doc.matchedTitle).catch(() => []);
+  const m = bestMatch(hits, doc.matchedTitle, doc.matchedYear || null, doc.type);
+  if (m?.movieId) {
+    await saveMapping({
+      tmdbId: doc.tmdbId || null, title: doc.matchedTitle, year: doc.matchedYear || null,
+      type: doc.type, provider: 'castle',
+      keys: { movieId: m.movieId, seasonMovieIds: doc.keys?.seasonMovieIds || {} },
+      matchedTitle: m.title || doc.matchedTitle, matchedYear: m.year || doc.matchedYear,
+      matchScore: Math.min(1, (m.score || 85) / 100), source: 'search', status: 'ok',
     });
+  }
+}
+
+// GET /api/castle/resolve?title=418&year=2026[&tmdb=...][&lang=1018][&movieId=...]
+//   series: add &season=1&episode=3
+// Returns { ok, title, movieId, languages, servers:[{label,url,kind:'hls'}] }.
+export const resolve = async (req, res) => {
+  try {
+    const { title, year, movieId, lang, season, episode, type, tmdb } = req.query;
+    if (!movieId && !title && !tmdb) return res.status(400).json({ error: 'title, tmdb or movieId required' });
+    const out = await resolveCastle({ tmdbId: tmdb, title, year, type, season, episode, movieId, lang });
+    res.set('Cache-Control', 'no-store'); // auth_key/expire URLs are short-lived
+    res.json(out);
   } catch (err) {
     res.status(502).json({ error: String(err.message || err) });
   }
 };
 
-export default { resolve };
+export default { resolve, resolveCastle, revalidateCastleDoc };
