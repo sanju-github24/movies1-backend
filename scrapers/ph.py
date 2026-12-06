@@ -707,6 +707,419 @@ def cmd_video(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _fmt_shortie_duration(seconds: Any) -> tuple[str, int]:
+    try:
+        sec = max(0, int(float(seconds or 0)))
+    except Exception:
+        return "", 0
+    if sec <= 0:
+        return "", 0
+    mins, rem = divmod(sec, 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs:
+        return f"{hrs}:{mins:02d}:{rem:02d}", sec
+    return f"{mins}:{rem:02d}", sec
+
+
+def _normalize_shortie(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    vkey = str(raw.get("vkey") or "").strip()
+    if not vkey or str(raw.get("type") or "").lower() == "ad":
+        return None
+
+    hls_streams: list[dict[str, Any]] = []
+    seen_q: set[str] = set()
+    for d in raw.get("mediaDefinitions") or []:
+        if not isinstance(d, dict) or not d.get("videoUrl"):
+            continue
+        fmt = str(d.get("format") or "").lower()
+        vurl = str(d["videoUrl"]).strip()
+        if fmt != "hls" or ".m3u8" not in vurl:
+            continue
+        q = str(d.get("quality") or d.get("height") or "").strip()
+        q_num = int(re.sub(r"\D", "", q) or 0) if q else 0
+        q_label = f"{q}p" if q and not q.endswith("p") and q.isdigit() else (q or "Auto")
+        if q_label in seen_q:
+            continue
+        seen_q.add(q_label)
+        hls_streams.append({
+            "quality": q_label,
+            "quality_num": q_num,
+            "width": int(d.get("width") or 0),
+            "height": int(d.get("height") or 0),
+            "format": "hls",
+            "url": vurl,
+        })
+
+    if not hls_streams:
+        return None
+
+    hls_streams.sort(key=lambda x: x["quality_num"], reverse=True)
+    # Prefer 1080p/720p portrait stream as primary
+    best_hls = hls_streams[0]["url"]
+
+    ttw = raw.get("trackingTimeWatched") if isinstance(raw.get("trackingTimeWatched"), dict) else {}
+    dur_str, dur_sec = _fmt_shortie_duration(ttw.get("video_duration"))
+
+    title = html_lib.unescape(str(raw.get("videoTitle") or vkey)).strip()
+    creator = html_lib.unescape(str(raw.get("name") or "")).strip()
+    badges = raw.get("badges") if isinstance(raw.get("badges"), dict) else {}
+
+    return {
+        "id": vkey,
+        "video_id": str(raw.get("videoId") or vkey),
+        "vkey": vkey,
+        "title": title,
+        "thumbnail": str(raw.get("largePreviewUrl") or raw.get("imageUrl") or "").strip(),
+        "poster": str(raw.get("imageUrl") or raw.get("largePreviewUrl") or "").strip(),
+        "avatar": str(raw.get("avatar") or "").strip(),
+        "creator": creator,
+        "profile_url": str(raw.get("profileUrl") or "").strip(),
+        "entity_type": str(raw.get("entityType") or "").strip(),
+        "entity_id": str(raw.get("entityId") or "").strip(),
+        "badges": {
+            "verified": bool(badges.get("verified")),
+            "premium": bool(badges.get("premium")),
+            "award": bool(badges.get("award")),
+        },
+        "likes": str(raw.get("likeInfo") or ""),
+        "like_count": int(raw.get("likeNumber") or 0),
+        "favorites": str(raw.get("favoriteInfo") or ""),
+        "comments": int(raw.get("commentCount") or 0),
+        "duration": dur_str,
+        "duration_sec": dur_sec,
+        "is_hd": bool(raw.get("isHD")),
+        "url": str(raw.get("linkUrl") or f"{PH_PRIMARY}/view_video.php?viewkey={vkey}"),
+        "shortie_url": str(raw.get("shortieUrl") or raw.get("uniqueUrl") or f"{PH_PRIMARY}/shorties/{vkey}"),
+        "m3u8_url": best_hls,
+        "media_urls": hls_streams,
+    }
+
+
+def _shorties_session(saved_cookies: dict[str, Any] | None = None) -> requests.Session:
+    session = requests.Session(impersonate="chrome")
+    if isinstance(saved_cookies, dict):
+        for k, v in saved_cookies.items():
+            if k and v is not None:
+                session.cookies.set(str(k), str(v))
+    return session
+
+
+def _extract_shorties_bootstrap(html: str) -> dict[str, Any]:
+    tok_m = re.search(r'id="shorties"[^>]*data-token="([^"]+)"', html) or re.search(r'data-token="([^"]{24,})"', html)
+    token = tok_m.group(1).strip() if tok_m else ""
+    seed_m = re.search(r'\bddSeed\s*=\s*["\']?([0-9]+)', html)
+    off_m = re.search(r'\bddOffset\s*=\s*["\']?([0-9]+)', html)
+
+    videos: list[Any] = []
+    marker = "JSON_SHORTIES = insertAfterNthPosition("
+    pos = html.find(marker)
+    if pos != -1:
+        arr_start = html.find("[", pos + len(marker))
+        if arr_start != -1:
+            try:
+                parsed, _ = json.JSONDecoder().raw_decode(html, arr_start)
+                if isinstance(parsed, list):
+                    videos = parsed
+            except Exception:
+                pass
+
+    return {
+        "token": token,
+        "seed": seed_m.group(1) if seed_m else "",
+        "offset": off_m.group(1) if off_m else "0",
+        "videos": videos,
+    }
+
+
+def _bootstrap_shorties(session: requests.Session, orientation: str = "straight", vkey: str = "") -> dict[str, Any]:
+    prefix = "/gay/shorties" if orientation == "gay" else "/shorties"
+    rel = f"{prefix}/{quote(vkey)}" if vkey else prefix
+    last_err: Exception | None = None
+    for base in (PH_PRIMARY, PH_ALT):
+        try:
+            resp = session.get(f"{base}{rel}", headers=PH_HEADERS, timeout=15, allow_redirects=True)
+            if resp.status_code == 200 and resp.text and "JSON_SHORTIES" in resp.text:
+                boot = _extract_shorties_bootstrap(resp.text)
+                if boot["token"]:
+                    boot["base_url"] = base
+                    return boot
+        except Exception as exc:
+            last_err = exc
+    raise RuntimeError(f"Failed to bootstrap Pornhub Shorties: {last_err}")
+
+
+def _shorties_json_request(
+    session: requests.Session,
+    base: str,
+    path_and_query: str,
+    token: str,
+    method: str = "GET",
+    body: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], str]:
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "X-Request-Token": token,
+        "Referer": f"{base}/shorties",
+        "Origin": base,
+    }
+    url = f"{base}{path_and_query}"
+    if method == "POST":
+        resp = session.post(url, headers=headers, json=body or {}, timeout=14)
+    else:
+        resp = session.get(url, headers=headers, timeout=14)
+
+    if resp.status_code == 403:
+        tok_resp = session.post(
+            f"{base}/shorties/token",
+            headers={"Accept": "application/json", "Referer": f"{base}/shorties", "Origin": base},
+            timeout=10,
+        )
+        if tok_resp.status_code == 200:
+            new_tok = (tok_resp.json() or {}).get("token")
+            if new_tok:
+                token = str(new_tok)
+                headers["X-Request-Token"] = token
+                if method == "GET":
+                    url = re.sub(r"([?&]token=)[^&]*", rf"\g<1>{quote(token)}", url)
+                    resp = session.get(url, headers=headers, timeout=14)
+                else:
+                    if isinstance(body, dict) and "token" in body:
+                        body = {**body, "token": token}
+                    resp = session.post(url, headers=headers, json=body or {}, timeout=14)
+
+    if resp.status_code != 200:
+        raise RuntimeError(f"Shorties API returned HTTP {resp.status_code}")
+    return resp.json() or {}, token
+
+
+def _export_cookies(session: requests.Session) -> dict[str, str]:
+    try:
+        return {str(k): str(v) for k, v in session.cookies.items()}
+    except Exception:
+        return {}
+
+
+def cmd_shorties(args: argparse.Namespace) -> dict[str, Any]:
+    orientation = "gay" if str(args.orientation or "").lower() == "gay" else "straight"
+    batches = max(1, min(6, int(args.batches or 3)))
+    state: dict[str, Any] = {}
+    if getattr(args, "state", ""):
+        try:
+            state = json.loads(args.state) or {}
+        except Exception:
+            state = {}
+
+    session = _shorties_session(state.get("cookies"))
+    items: list[dict[str, Any]] = []
+    seen_vkeys: set[str] = set()
+
+    def _add_raw(raw_list: list[Any]) -> None:
+        for raw in raw_list or []:
+            norm = _normalize_shortie(raw)
+            if norm and norm["vkey"] not in seen_vkeys:
+                seen_vkeys.add(norm["vkey"])
+                items.append(norm)
+
+    if state.get("token"):
+        base = str(state.get("base_url") or PH_PRIMARY)
+        token = str(state["token"])
+        seed = str(state.get("seed") or "")
+        offset = str(state.get("offset") or "0")
+        remaining = batches
+    else:
+        boot = _bootstrap_shorties(session, orientation)
+        base = boot["base_url"]
+        token = boot["token"]
+        seed = boot["seed"]
+        offset = boot["offset"]
+        _add_raw(boot["videos"])
+        remaining = max(0, batches - 1)
+
+    for _ in range(remaining):
+        params: dict[str, str] = {
+            "token": token,
+            "offset": str(offset or "0"),
+            "orientation": orientation,
+        }
+        if seed:
+            params["seed"] = str(seed)
+        try:
+            data, token = _shorties_json_request(session, base, f"/shorties/get?{urlencode(params)}", token)
+        except Exception:
+            # Session expired -> re-bootstrap seamlessly once
+            boot = _bootstrap_shorties(session, orientation)
+            base, token, seed, offset = boot["base_url"], boot["token"], boot["seed"], boot["offset"]
+            _add_raw(boot["videos"])
+            break
+        if data.get("seed"):
+            seed = str(data["seed"])
+        if data.get("offset") is not None:
+            offset = str(data["offset"])
+        _add_raw(data.get("videos") or [])
+
+    return {
+        "ok": True,
+        "orientation": orientation,
+        "count": len(items),
+        "has_more": len(items) > 0,
+        "items": items,
+        "session_state": {
+            "base_url": base,
+            "token": token,
+            "seed": seed,
+            "offset": offset,
+            "cookies": _export_cookies(session),
+        },
+    }
+
+
+def cmd_shorties_tag(args: argparse.Namespace) -> dict[str, Any]:
+    orientation = "gay" if str(args.orientation or "").lower() == "gay" else "straight"
+    raw_slug = re.sub(r"[^a-zA-Z0-9\s_-]+", "", str(args.slug or "")).strip().lower()
+    slug = re.sub(r"[\s_]+", "-", raw_slug).strip("-")
+    if not slug:
+        raise ValueError("Tag or category slug required")
+    kind = "tag" if str(args.kind or "").lower() == "tag" else "category"
+
+    state: dict[str, Any] = {}
+    if getattr(args, "state", ""):
+        try:
+            state = json.loads(args.state) or {}
+        except Exception:
+            state = {}
+
+    session = _shorties_session(state.get("cookies"))
+    if state.get("token"):
+        base = str(state.get("base_url") or PH_PRIMARY)
+        token = str(state["token"])
+        seed = str(state.get("seed") or "")
+        offset = str(state.get("offset") or "0")
+    else:
+        boot = _bootstrap_shorties(session, orientation)
+        base = boot["base_url"]
+        token = boot["token"]
+        seed = ""
+        offset = "0"
+
+    def _query(use_kind: str) -> dict[str, Any]:
+        nonlocal token
+        params = {
+            "orientation": orientation,
+            "offset": str(offset or "0"),
+            "type": use_kind,
+            "token": token,
+        }
+        if seed:
+            params["seed"] = str(seed)
+        data, token = _shorties_json_request(
+            session, base, f"/shorties/tag/{quote(slug)}?{urlencode(params)}", token
+        )
+        return data
+
+    data = _query(kind)
+    raw_videos = data.get("shortiesWatchPageData") or []
+    if not raw_videos and not state.get("token") and kind == "category":
+        data = _query("tag")
+        raw_videos = data.get("shortiesWatchPageData") or []
+        if raw_videos:
+            kind = "tag"
+
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in raw_videos:
+        norm = _normalize_shortie(raw)
+        if norm and norm["vkey"] not in seen:
+            seen.add(norm["vkey"])
+            items.append(norm)
+
+    next_seed = str(data.get("seed") or seed or "")
+    next_offset = str(data.get("offset") if data.get("offset") is not None else offset)
+    total_count = int(data.get("totalCount") or 0)
+
+    return {
+        "ok": True,
+        "slug": slug,
+        "kind": kind,
+        "tag_name": str(data.get("tagName") or slug).strip(),
+        "orientation": orientation,
+        "total_count": total_count,
+        "count": len(items),
+        "has_more": len(items) > 0 and (total_count == 0 or int(next_offset or 0) < total_count),
+        "items": items,
+        "session_state": {
+            "base_url": base,
+            "token": token,
+            "seed": next_seed,
+            "offset": next_offset,
+            "cookies": _export_cookies(session),
+        },
+    }
+
+
+def cmd_shorties_video(args: argparse.Namespace) -> dict[str, Any]:
+    vkey = re.sub(r"[^a-zA-Z0-9_-]", "", str(args.vkey or "").strip())
+    if not vkey:
+        raise ValueError("Shortie vkey required")
+    orientation = "gay" if str(args.orientation or "").lower() == "gay" else "straight"
+    session = _shorties_session()
+    boot = _bootstrap_shorties(session, orientation, vkey=vkey)
+    for raw in boot.get("videos") or []:
+        norm = _normalize_shortie(raw)
+        if norm and norm["vkey"] == vkey:
+            return {"ok": True, "video": norm}
+    data, _ = _shorties_json_request(
+        session, boot["base_url"], "/shorties/getVideo", boot["token"],
+        method="POST", body={"token": boot["token"], "vkey": vkey},
+    )
+    norm = _normalize_shortie(data)
+    if not norm:
+        raise RuntimeError(f"Shortie {vkey} not playable")
+    return {"ok": True, "video": norm}
+
+
+def cmd_shorties_profile(args: argparse.Namespace) -> dict[str, Any]:
+    entity_id = re.sub(r"[^0-9]", "", str(args.entity_id or "").strip())
+    entity_type = re.sub(r"[^a-zA-Z0-9_-]", "", str(args.entity_type or "Mpp").strip()) or "Mpp"
+    if not entity_id:
+        raise ValueError("entity_id required")
+    session = _shorties_session()
+    boot = _bootstrap_shorties(session, "straight")
+    data, _ = _shorties_json_request(
+        session, boot["base_url"], "/shorties/userProfile", boot["token"],
+        method="POST", body={"id": int(entity_id), "type": entity_type, "token": boot["token"]},
+    )
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in data.get("videoList") or []:
+        if not isinstance(raw, dict):
+            continue
+        link = str(raw.get("link") or "").strip()
+        m = re.search(r"/shorties/([a-zA-Z0-9]+)", link)
+        vkey = m.group(1) if m else str(raw.get("vkey") or "").strip()
+        if not vkey or vkey in seen:
+            continue
+        seen.add(vkey)
+        items.append({
+            "id": vkey,
+            "vkey": vkey,
+            "title": html_lib.unescape(str(raw.get("title") or vkey)).strip(),
+            "thumbnail": str(raw.get("imageUrl") or "").strip(),
+            "duration": str(raw.get("duration") or "").strip(),
+            "shortie_url": link or f"{PH_PRIMARY}/shorties/{vkey}",
+        })
+    return {
+        "ok": True,
+        "entity_id": entity_id,
+        "entity_type": str(data.get("entityType") or entity_type),
+        "subscribers": str(data.get("subscribersNumber") or ""),
+        "video_count": str(data.get("videoCount") or ""),
+        "items": items,
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Pornhub JSON bridge (p-api)")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -743,6 +1156,25 @@ def _build_parser() -> argparse.ArgumentParser:
     p_vid = sub.add_parser("video")
     p_vid.add_argument("--id", required=True)
 
+    p_sh = sub.add_parser("shorties")
+    p_sh.add_argument("--orientation", default="straight")
+    p_sh.add_argument("--batches", type=int, default=3)
+    p_sh.add_argument("--state", default="")
+
+    p_sht = sub.add_parser("shorties-tag")
+    p_sht.add_argument("--slug", required=True)
+    p_sht.add_argument("--kind", default="category")
+    p_sht.add_argument("--orientation", default="straight")
+    p_sht.add_argument("--state", default="")
+
+    p_shv = sub.add_parser("shorties-video")
+    p_shv.add_argument("--vkey", required=True)
+    p_shv.add_argument("--orientation", default="straight")
+
+    p_shp = sub.add_parser("shorties-profile")
+    p_shp.add_argument("--entity-id", required=True)
+    p_shp.add_argument("--entity-type", default="Mpp")
+
     return parser
 
 
@@ -760,6 +1192,10 @@ def main() -> None:
             "pornstars": cmd_pornstars,
             "pornstar": cmd_pornstar,
             "video": cmd_video,
+            "shorties": cmd_shorties,
+            "shorties-tag": cmd_shorties_tag,
+            "shorties-video": cmd_shorties_video,
+            "shorties-profile": cmd_shorties_profile,
         }
         payload = dispatch[args.cmd](args)
         print(json.dumps(payload, ensure_ascii=False))

@@ -1,9 +1,39 @@
+import crypto from "crypto";
 import express from "express";
 import { createTtlCache, runPythonJson } from "../utils/pyBridge.js";
 
 const router = express.Router();
 const remember = createTtlCache(400);
 const runPh = (args, timeoutMs = 45000) => runPythonJson("scrapers/ph.py", args, timeoutMs);
+
+const SHORTIES_CURSOR_TTL = 20 * 60 * 1000;
+const shortiesCursors = new Map();
+
+function saveShortiesCursor(sessionState) {
+  if (!sessionState || !sessionState.token) return "";
+  const id = crypto.randomBytes(9).toString("base64url");
+  const now = Date.now();
+  for (const [k, v] of shortiesCursors) {
+    if (now - v.ts > SHORTIES_CURSOR_TTL) shortiesCursors.delete(k);
+  }
+  if (shortiesCursors.size >= 250) {
+    const oldest = shortiesCursors.keys().next().value;
+    if (oldest) shortiesCursors.delete(oldest);
+  }
+  shortiesCursors.set(id, { state: sessionState, ts: now });
+  return id;
+}
+
+function takeShortiesCursor(id) {
+  if (!id) return null;
+  const hit = shortiesCursors.get(String(id));
+  if (!hit) return null;
+  if (Date.now() - hit.ts > SHORTIES_CURSOR_TTL) {
+    shortiesCursors.delete(String(id));
+    return null;
+  }
+  return hit.state;
+}
 
 const VALID_SORTS = new Set(["mv", "mr", "tr", "lg"]);
 const VALID_TIME = new Set(["t", "w", "m", "y"]);
@@ -162,6 +192,76 @@ router.get("/pornstar/:name", async (req, res) => {
     res.status(502).json({ ok: false, error: err.message });
   }
 });
+
+// GET /api/ph/shorties/profile?id=...&type=Mpp
+router.get("/shorties/profile", async (req, res) => {
+  try {
+    const entityId = String(req.query.id || req.query.entity_id || "").trim().slice(0, 60);
+    const entityType = String(req.query.type || req.query.entity_type || "Mpp").trim().slice(0, 30);
+    if (!/^\d+$/.test(entityId)) {
+      return res.status(400).json({ ok: false, error: "Valid profile entity id required" });
+    }
+    const data = await remember(`shorties-profile:${entityId}:${entityType}`, 10 * 60 * 1000, () =>
+      runPh(["shorties-profile", "--entity-id", entityId, "--entity-type", entityType], 40000)
+    );
+    res.set("Cache-Control", "public, max-age=300");
+    res.json(data);
+  } catch (err) {
+    res.status(502).json({ ok: false, error: err.message });
+  }
+});
+
+// GET /api/ph/shorties/video/:vkey
+router.get("/shorties/video/:vkey", async (req, res) => {
+  try {
+    const vkey = String(req.params.vkey || "").trim().slice(0, 80);
+    if (!vkey) return res.status(400).json({ ok: false, error: "Shortie vkey required" });
+    const orientation = req.query.orientation === "gay" ? "gay" : "straight";
+    const data = await remember(`shorties-video:${orientation}:${vkey}`, 5 * 60 * 1000, () =>
+      runPh(["shorties-video", "--vkey", vkey, "--orientation", orientation], 40000)
+    );
+    res.json(data);
+  } catch (err) {
+    res.status(502).json({ ok: false, error: err.message });
+  }
+});
+
+async function handleShortiesFeed(req, res) {
+  try {
+    const orientation = req.query.orientation === "gay" ? "gay" : "straight";
+    const slug = String(req.params.slug || req.query.tag || req.query.category || req.query.q || "").trim().slice(0, 80);
+    const kind = req.query.kind === "tag" ? "tag" : "category";
+    const cursor = String(req.query.cursor || "").trim();
+    const batches = Math.max(1, Math.min(5, parseInt(req.query.batches, 10) || 3));
+    const cursorState = takeShortiesCursor(cursor);
+
+    const runFeed = async () => {
+      const args = slug
+        ? ["shorties-tag", "--slug", slug, "--kind", kind, "--orientation", orientation]
+        : ["shorties", "--orientation", orientation, "--batches", String(batches)];
+      if (cursorState) {
+        args.push("--state", JSON.stringify(cursorState));
+      }
+      return runPh(args, 45000);
+    };
+
+    // Cache fresh initial requests briefly (skip cache on explicit cursor or refresh=1)
+    const canCache = !cursorState && req.query.refresh !== "1";
+    const raw = canCache
+      ? await remember(`shorties:${orientation}:${slug}:${kind}:${batches}`, 3 * 60 * 1000, runFeed)
+      : await runFeed();
+
+    const { session_state: nextState, ...clean } = raw || {};
+    const next_cursor = nextState ? saveShortiesCursor(nextState) : "";
+    res.set("Cache-Control", canCache ? "public, max-age=120" : "no-store");
+    res.json({ ...clean, next_cursor });
+  } catch (err) {
+    res.status(502).json({ ok: false, error: err.message });
+  }
+}
+
+router.get("/shorties/tag/:slug", handleShortiesFeed);
+router.get("/shorties", handleShortiesFeed);
 
 // GET /api/ph/video/:id
 router.get("/video/:id", async (req, res) => {
