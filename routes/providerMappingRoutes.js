@@ -127,10 +127,15 @@ anchorSignalRouter.post('/warm', async (req, res) => {
     const mbHit = Boolean(mbDoc && (mbDoc.status === 'pinned' || mbDoc.status === 'ok') && mbDoc.keys?.subjectId);
     const csHit = Boolean(csDoc && (csDoc.status === 'pinned' || csDoc.status === 'ok') && csDoc.keys?.movieId);
     const hasCached = mbHit || csHit;
+    const pinned = [
+      mbHit && mbDoc.status === 'pinned' ? 'moviebox' : null,
+      csHit && csDoc.status === 'pinned' ? 'castle' : null,
+    ].filter(Boolean);
     res.json({
       ok: true,
       hasCached,
       providers: [mbHit ? 'moviebox' : null, csHit ? 'castle' : null].filter(Boolean),
+      pinned,
     });
 
     if (hasCached) {
