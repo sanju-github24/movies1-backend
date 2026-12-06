@@ -702,7 +702,8 @@ const CORS_HEADERS = {
   'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges',
 };
 
-const proxyBaseOf = (req) => `${req.headers['x-forwarded-proto'] || req.protocol || 'https'}://${req.get('host')}${req.baseUrl}/proxy`;
+// Keep ".m3u8" in the manifest URL so VideoPlayer & native HLS always load it via HLS.
+const proxyBaseOf = (req) => `${req.headers['x-forwarded-proto'] || req.protocol || 'https'}://${req.get('host')}${req.baseUrl}/master.m3u8`;
 
 // GET /api/hdplay4u/resolve?imdb=...&tmdb=...&title=...&year=...&type=movie|tv&season=1&episode=1[&lang=][&quality=]
 router.get('/resolve', async (req, res) => {
@@ -760,16 +761,16 @@ router.get('/search', async (req, res) => {
   }
 });
 
-router.options('/proxy', (_req, res) => {
+router.options(['/proxy', '/master.m3u8', '/playlist.m3u8'], (_req, res) => {
   Object.entries(CORS_HEADERS).forEach(([k, v]) => res.setHeader(k, v));
   res.status(204).end();
 });
 
-// GET /api/hdplay4u/proxy?url=<encoded>
+// GET /api/hdplay4u/master.m3u8?url=<encoded> (and /playlist.m3u8, /proxy aliases)
 // Injects Referer: https://hdplay4u.tv/ and inspects initial bytes so HLS
 // playlists served under decoy extensions (.jpg, .png, .css, .html, .js) are
-// still rewritten back through this proxy while binary segments stream through.
-router.get('/proxy', async (req, res) => {
+// still rewritten cleanly while media segments stream via Cloudflare Worker.
+router.get(['/proxy', '/master.m3u8', '/playlist.m3u8'], async (req, res) => {
   let targetUrl = String(req.query.url || '').trim();
   try { targetUrl = decodeURIComponent(targetUrl); } catch { /* already decoded */ }
   if (!/^https?:\/\//i.test(targetUrl)) {
