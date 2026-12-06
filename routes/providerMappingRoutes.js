@@ -9,6 +9,9 @@ import {
 import { clearMoviboxCache, searchMovieboxCandidates, fetchDetailDubs } from './moviboxRoutes.js';
 import { resolveMbHlsTitle, clearMbHlsCaches } from './mbHlsRoutes.js';
 import { resolveCastle, searchCastleCandidates, castleDetail } from '../controllers/castleController.js';
+import { resolveHdplay4u, searchHdplay4uCandidates, clearHdplay4uCache } from './hdplay4uRoutes.js';
+
+const ALL_PROVIDERS = ['moviebox', 'castle', 'hdplay4u'];
 
 async function tmdbMetaFor(tmdbId, type = 'movie') {
   const clean = String(tmdbId || '').replace(/\D/g, '');
@@ -72,6 +75,29 @@ async function refetchProvider({ doc = null, tmdbId = null, type = 'movie', titl
     };
   }
 
+  if (provider === 'hdplay4u') {
+    clearHdplay4uCache();
+    const out = await resolveHdplay4u({
+      imdbId: doc?.keys?.imdbId || '',
+      tmdbId: cleanTmdb ? String(cleanTmdb) : '',
+      title: useTitle,
+      year: useYear || 0,
+      type: kType,
+      season: kType === 'tv' ? 1 : 1,
+      episode: 1,
+      forceRefresh: true,
+    });
+    const updated = await ProviderMapping.findOne({ lookupKey, provider: 'hdplay4u' }).lean();
+    const langCount = out?.languages?.length || updated?.keys?.languages?.length || 0;
+    const qualCount = out?.qualities?.length || updated?.keys?.qualities?.length || 0;
+    return {
+      item: updated,
+      summary: out?.ok
+        ? `HDPlay4u refetched — ${langCount} language(s), ${qualCount} quality option(s)`
+        : `HDPlay4u refetched — ${out?.reason || 'no streams found upstream'}`,
+    };
+  }
+
   // Castle
   clearCachedStreamsForPrefix('castle:');
   const out = await resolveCastle({
@@ -115,26 +141,30 @@ anchorSignalRouter.post('/warm', async (req, res) => {
     Promise.allSettled([
       resolveMbHlsTitle({ tmdb: tmdbId, title, year: Number(year) || 0, type, se, ep }),
       title ? resolveCastle({ tmdbId, title, year, type, season: se || null, episode: ep || null }) : Promise.resolve(null),
+      resolveHdplay4u({ tmdbId, title, year: Number(year) || 0, type, season: se || 1, episode: ep || 1 }),
     ]).catch(() => {});
     return;
   }
 
   try {
-    const [mbDoc, csDoc] = await Promise.all([
+    const [mbDoc, csDoc, hdDoc] = await Promise.all([
       getMapping({ tmdbId, title, year: Number(year) || 0, type, provider: 'moviebox' }),
       getMapping({ tmdbId, title, year: Number(year) || 0, type, provider: 'castle' }),
+      getMapping({ tmdbId, title, year: Number(year) || 0, type, provider: 'hdplay4u' }),
     ]);
     const mbHit = Boolean(mbDoc && (mbDoc.status === 'pinned' || mbDoc.status === 'ok') && mbDoc.keys?.subjectId);
     const csHit = Boolean(csDoc && (csDoc.status === 'pinned' || csDoc.status === 'ok') && csDoc.keys?.movieId);
-    const hasCached = mbHit || csHit;
+    const hdHit = Boolean(hdDoc && (hdDoc.status === 'pinned' || hdDoc.status === 'ok') && (hdDoc.keys?.watchPath || hdDoc.keys?.imdbId));
+    const hasCached = mbHit || csHit || hdHit;
     const pinned = [
       mbHit && mbDoc.status === 'pinned' ? 'moviebox' : null,
       csHit && csDoc.status === 'pinned' ? 'castle' : null,
+      hdHit && hdDoc.status === 'pinned' ? 'hdplay4u' : null,
     ].filter(Boolean);
     res.json({
       ok: true,
       hasCached,
-      providers: [mbHit ? 'moviebox' : null, csHit ? 'castle' : null].filter(Boolean),
+      providers: [mbHit ? 'moviebox' : null, csHit ? 'castle' : null, hdHit ? 'hdplay4u' : null].filter(Boolean),
       pinned,
     });
 
@@ -142,16 +172,17 @@ anchorSignalRouter.post('/warm', async (req, res) => {
       Promise.allSettled([
         mbHit ? resolveMbHlsTitle({ tmdb: tmdbId, title: mbDoc.matchedTitle || title, year: Number(year) || 0, type, se, ep }) : Promise.resolve(null),
         csHit ? resolveCastle({ tmdbId, title: csDoc.matchedTitle || title, year, type, season: se || null, episode: ep || null, movieId: csDoc.keys?.seasonMovieIds?.[se] || csDoc.keys.movieId }) : Promise.resolve(null),
+        hdHit ? resolveHdplay4u({ imdbId: hdDoc.keys?.imdbId || '', tmdbId, title: hdDoc.matchedTitle || title, year: Number(year) || 0, type, season: se || 1, episode: ep || 1 }) : Promise.resolve(null),
       ]).catch(() => {});
     }
   } catch {
-    res.json({ ok: true, hasCached: false, providers: [] });
+    res.json({ ok: true, hasCached: false, providers: [], pinned: [] });
   }
 });
 
 // Feedback signal from VideoPlayer / WatchPage (marks cached IDs healthy or stale)
 anchorSignalRouter.post('/signal', async (req, res) => {
-  const provider = req.body?.provider === 'castle' ? 'castle' : req.body?.provider === 'moviebox' ? 'moviebox' : '';
+  const provider = ALL_PROVIDERS.includes(req.body?.provider) ? req.body.provider : '';
   if (!provider) return res.status(400).json({ ok: false, error: 'invalid provider' });
   const tmdbId = /^\d{1,9}$/.test(String(req.body?.tmdbId || '')) ? Number(req.body.tmdbId) : null;
   const type = req.body?.type === 'tv' ? 'tv' : 'movie';
@@ -179,7 +210,7 @@ const adminRouter = express.Router();
 adminRouter.get('/', requireAdmin, async (req, res) => {
   try {
     const q = String(req.query.q || '').trim();
-    const provider = ['moviebox', 'castle'].includes(req.query.provider) ? req.query.provider : '';
+    const provider = ALL_PROVIDERS.includes(req.query.provider) ? req.query.provider : '';
     const status = ['ok', 'pinned', 'stale', 'negative'].includes(req.query.status) ? req.query.status : '';
     const limit = Math.min(100, Math.max(10, parseInt(req.query.limit, 10) || 40));
 
@@ -209,12 +240,12 @@ adminRouter.get('/', requireAdmin, async (req, res) => {
   }
 });
 
-// Search MoviBox & Castle upstream candidates by title or TMDB ID so admin can inspect/copy/pin IDs
+// Search MoviBox, Castle & HDPlay4u upstream candidates by title or TMDB ID so admin can inspect/copy/pin IDs
 adminRouter.get('/lookup', requireAdmin, async (req, res) => {
   try {
     const tmdbId = /^\d{1,9}$/.test(String(req.query.tmdbId || '')) ? String(req.query.tmdbId) : '';
     const type = req.query.type === 'tv' ? 'tv' : 'movie';
-    const provider = ['moviebox', 'castle'].includes(req.query.provider) ? req.query.provider : 'all';
+    const provider = ALL_PROVIDERS.includes(req.query.provider) ? req.query.provider : 'all';
     let q = String(req.query.q || '').trim();
     let year = 0;
 
@@ -225,12 +256,15 @@ adminRouter.get('/lookup', requireAdmin, async (req, res) => {
     }
     if (!q) return res.status(400).json({ success: false, message: 'Provide a title query or valid TMDB ID' });
 
-    const [mbRes, castleRes] = await Promise.all([
+    const [mbRes, castleRes, hdRes] = await Promise.all([
       (provider === 'all' || provider === 'moviebox')
         ? searchMovieboxCandidates(q, type).then((items) => ({ items, error: '' })).catch((e) => ({ items: [], error: e.message }))
         : Promise.resolve({ items: [], error: '' }),
       (provider === 'all' || provider === 'castle')
         ? searchCastleCandidates(q).then((items) => ({ items, error: '' })).catch((e) => ({ items: [], error: e.message }))
+        : Promise.resolve({ items: [], error: '' }),
+      (provider === 'all' || provider === 'hdplay4u')
+        ? searchHdplay4uCandidates(q, type).then((items) => ({ items, error: '' })).catch((e) => ({ items: [], error: e.message }))
         : Promise.resolve({ items: [], error: '' }),
     ]);
 
@@ -244,6 +278,8 @@ adminRouter.get('/lookup', requireAdmin, async (req, res) => {
       movieboxError: mbRes.error || undefined,
       castle: castleRes.items,
       castleError: castleRes.error || undefined,
+      hdplay4u: hdRes.items,
+      hdplay4uError: hdRes.error || undefined,
     });
   } catch (e) {
     res.status(500).json({ success: false, message: e.message });
@@ -253,7 +289,7 @@ adminRouter.get('/lookup', requireAdmin, async (req, res) => {
 // Pin or update an admin override (replaces hardcoded MB_OVERRIDES)
 adminRouter.put('/pin', requireAdmin, async (req, res) => {
   try {
-    const provider = ['moviebox', 'castle'].includes(req.body?.provider) ? req.body.provider : '';
+    const provider = ALL_PROVIDERS.includes(req.body?.provider) ? req.body.provider : '';
     const type = req.body?.type === 'tv' ? 'tv' : 'movie';
     const tmdbId = /^\d{1,9}$/.test(String(req.body?.tmdbId || '')) ? Number(req.body.tmdbId) : null;
     let matchedTitle = String(req.body?.matchedTitle || '').trim();
@@ -282,7 +318,7 @@ adminRouter.put('/pin', requireAdmin, async (req, res) => {
       }
       dubsChecked = dubs.length > 0;
       keys = { subjectId, detailPath, dubs };
-    } else {
+    } else if (provider === 'castle') {
       const movieId = String(req.body?.movieId || '').replace(/[^0-9]/g, '');
       if (!movieId) return res.status(400).json({ success: false, message: 'Castle requires numeric movieId' });
       let seasonMovieIds = (req.body?.seasonMovieIds && typeof req.body.seasonMovieIds === 'object') ? req.body.seasonMovieIds : {};
@@ -297,6 +333,24 @@ adminRouter.put('/pin', requireAdmin, async (req, res) => {
         } catch { /* non-fatal */ }
       }
       keys = { movieId, seasonMovieIds };
+    } else {
+      const imdbRaw = String(req.body?.imdbId || '').trim().toLowerCase();
+      const imdbId = /^tt\d+$/i.test(imdbRaw) ? imdbRaw : '';
+      let watchPath = String(req.body?.watchPath || '').trim();
+      if (/^https?:\/\//i.test(watchPath)) {
+        try { watchPath = new URL(watchPath).pathname; } catch { /* keep raw */ }
+      }
+      if (!watchPath && imdbId) {
+        watchPath = type === 'tv' ? `/series/${imdbId}` : `/watch/${imdbId}`;
+      }
+      if (!watchPath && !imdbId) {
+        return res.status(400).json({ success: false, message: 'HDPlay4u requires IMDb ID (e.g. tt38192494) or watchPath (e.g. /watch/tt38192494)' });
+      }
+      const cleanPath = String(watchPath).replace(/\/s-\d+\/ep-\d+$/i, '');
+      const languages = Array.isArray(req.body?.languages) ? req.body.languages : [];
+      const qualities = Array.isArray(req.body?.qualities) ? req.body.qualities : [];
+      keys = { imdbId, watchPath: cleanPath, languages, qualities };
+      dubsChecked = languages.length > 0;
     }
 
     const doc = await saveMapping({
@@ -314,6 +368,7 @@ adminRouter.put('/pin', requireAdmin, async (req, res) => {
       dubsChecked,
     });
     if (provider === 'castle') clearCachedStreamsForPrefix('castle:');
+    else if (provider === 'hdplay4u') clearHdplay4uCache();
     else { clearMoviboxCache(); clearMbHlsCaches({ tmdb: tmdbId ? String(tmdbId) : '', title: matchedTitle }); }
     res.json({ success: true, item: doc });
   } catch (e) {
@@ -321,18 +376,18 @@ adminRouter.put('/pin', requireAdmin, async (req, res) => {
   }
 });
 
-// Deep refetch by TMDB ID / title (clears all caches & pulls latest HD/languages for MovieBox & Castle)
+// Deep refetch by TMDB ID / title (clears all caches & pulls latest HD/languages for MovieBox, Castle & HDPlay4u)
 adminRouter.post('/refetch-title', requireAdmin, async (req, res) => {
   try {
     const tmdbId = /^\d{1,9}$/.test(String(req.body?.tmdbId || '')) ? Number(req.body.tmdbId) : null;
     const type = req.body?.type === 'tv' ? 'tv' : 'movie';
     const title = String(req.body?.title || '').trim();
     const year = Number(req.body?.year) || 0;
-    const onlyProvider = ['moviebox', 'castle'].includes(req.body?.provider) ? req.body.provider : '';
+    const onlyProvider = ALL_PROVIDERS.includes(req.body?.provider) ? req.body.provider : '';
     if (!tmdbId && !title) {
       return res.status(400).json({ success: false, message: 'tmdbId or title is required' });
     }
-    const providers = onlyProvider ? [onlyProvider] : ['moviebox', 'castle'];
+    const providers = onlyProvider ? [onlyProvider] : ALL_PROVIDERS;
     const results = [];
     for (const p of providers) {
       const lookupKey = makeLookupKey({ tmdbId, title, year, type });
@@ -366,6 +421,7 @@ adminRouter.delete('/:id', requireAdmin, async (req, res) => {
     if (doc) {
       invalidateMappingL1(doc.lookupKey, doc.provider);
       if (doc.provider === 'castle') clearCachedStreamsForPrefix('castle:');
+      else if (doc.provider === 'hdplay4u') clearHdplay4uCache();
       else {
         clearMoviboxCache();
         clearMbHlsCaches({ tmdb: doc.tmdbId ? String(doc.tmdbId) : '', title: doc.matchedTitle, subjectIds: [doc.keys?.subjectId] });

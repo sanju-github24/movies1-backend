@@ -13,7 +13,7 @@ const providerMappingSchema = new mongoose.Schema({
   lookupKey: { type: String, required: true },
   tmdbId: { type: Number, default: null },
   type: { type: String, enum: ['movie', 'tv'], required: true },
-  provider: { type: String, enum: ['moviebox', 'castle'], required: true },
+  provider: { type: String, enum: ['moviebox', 'castle', 'hdplay4u'], required: true },
 
   // Permanent provider-side keys (never store expiring stream signatures here)
   keys: {
@@ -24,6 +24,11 @@ const providerMappingSchema = new mongoose.Schema({
     // Castle
     movieId: { type: String, default: '' },
     seasonMovieIds: { type: mongoose.Schema.Types.Mixed, default: {} }, // { "1": "movieId", ... }
+    // HDPlay4u
+    imdbId: { type: String, default: '' },
+    watchPath: { type: String, default: '' },
+    languages: { type: [String], default: [] },
+    qualities: { type: [String], default: [] },
   },
 
   // Match quality & provenance

@@ -49,7 +49,7 @@ import subsRouter from './routes/subsRoutes.js';
 import liveNowRouter from './routes/liveNowRoutes.js';
 import bingrRouter from './routes/bingrRoutes.js';
 import mbHlsRouter from './routes/mbHlsRoutes.js';
-import hdplay4uRouter from './routes/hdplay4uRoutes.js';
+import hdplay4uRouter, { revalidateHdplay4uDoc } from './routes/hdplay4uRoutes.js';
 import serverOrderRouter from './routes/serverOrderRoutes.js';
 import siteDomainRouter from './routes/siteDomainRoutes.js';
 import anchorServerRouter from './routes/anchorServerRoutes.js';
@@ -5172,6 +5172,6 @@ app.listen(port, () => {
   prewarmMappings(500).catch(() => {});
   // Periodic background sweep for stale or old (>14d) mappings
   setInterval(() => {
-    runRevalidateSweep({ moviebox: revalidateMovieboxDoc, castle: revalidateCastleDoc }).catch(() => {});
+    runRevalidateSweep({ moviebox: revalidateMovieboxDoc, castle: revalidateCastleDoc, hdplay4u: revalidateHdplay4uDoc }).catch(() => {});
   }, 6 * 3600_000).unref?.();
 });

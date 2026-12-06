@@ -24,7 +24,10 @@ import express from 'express';
 import { once } from 'node:events';
 import { domainOf } from '../utils/siteDomains.js';
 import { TMDB_API_KEY } from './tmdbRoutes.js';
-import { normTitle, singleFlight } from '../utils/providerCache.js';
+import {
+  getMapping, saveMapping, reportMappingSuccess, reportMappingFailure,
+  normTitle, singleFlight, isTransientError, isCircuitOpen, recordTransientFailure, recordTransientSuccess,
+} from '../utils/providerCache.js';
 
 const router = express.Router();
 
@@ -58,6 +61,7 @@ class TtlMap {
     this.map.set(key, { value, exp: Date.now() + Math.max(1000, ttlMs) });
     while (this.map.size > this.max) this.map.delete(this.map.keys().next().value);
   }
+  clear() { this.map.clear(); }
 }
 
 const resolveCache = new TtlMap(2000, RESOLVE_TTL_MS);
@@ -426,11 +430,64 @@ function seasonSummary(paSeries) {
   return out;
 }
 
+export function clearHdplay4uCache() {
+  resolveCache.clear();
+  masterCache.clear();
+}
+
+export async function searchHdplay4uCandidates(q, type = '') {
+  const sr = await searchSite({ q, type, perPage: 20 });
+  return (sr.items || []).map((it) => ({
+    title: it.title || '',
+    year: yearOf(it.year || it.release_date) || null,
+    type: (it.media_type === 'series' || /^\/series\//i.test(it.watch || '')) ? 'tv' : 'movie',
+    imdbId: it.imdb_id || '',
+    tmdbId: Number(it.tmdb_id || 0) || null,
+    watchPath: it.watch || '',
+    languages: Array.isArray(it.langs) ? it.langs : [],
+    qualities: Array.isArray(it.qualities) ? it.qualities : [],
+  }));
+}
+
+export async function revalidateHdplay4uDoc(doc) {
+  if (!doc || doc.status === 'pinned') return;
+  const query = doc.keys?.imdbId || doc.matchedTitle;
+  if (!query) return;
+  const sr = await searchSite({ q: query, type: doc.type === 'tv' ? 'series' : 'movie', perPage: 20 }).catch(() => null);
+  const match = pickBestSearchMatch(sr?.items, {
+    tmdbId: doc.tmdbId,
+    imdbId: doc.keys?.imdbId,
+    title: doc.matchedTitle,
+    year: doc.matchedYear,
+    type: doc.type,
+  });
+  if (match?.watch) {
+    await saveMapping({
+      tmdbId: doc.tmdbId || match.tmdb_id || null,
+      title: doc.matchedTitle || match.title,
+      year: doc.matchedYear || yearOf(match.year) || 0,
+      type: doc.type,
+      provider: 'hdplay4u',
+      keys: {
+        imdbId: match.imdb_id || doc.keys?.imdbId || '',
+        watchPath: String(match.watch).replace(/\/s-\d+\/ep-\d+$/i, ''),
+        languages: Array.isArray(match.langs) ? match.langs : (doc.keys?.languages || []),
+        qualities: Array.isArray(match.qualities) ? match.qualities : (doc.keys?.qualities || []),
+      },
+      matchedTitle: match.title || doc.matchedTitle,
+      matchedYear: yearOf(match.year) || doc.matchedYear || null,
+      matchScore: 1,
+      source: 'search',
+      status: 'ok',
+    });
+  }
+}
+
 /**
  * Resolve a title on hdplay4u.tv by IMDb id, TMDB id, or title+year.
- * Returns null / { ok:false, reason } when the title or requested episode does not exist.
+ * Checks ProviderMapping (pinned / ok / negative) in MongoDB and persists matches.
  */
-export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', year = 0, type = '', season = 1, episode = 1, lang = '', quality = '', proxyBase = '' } = {}) {
+export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', year = 0, type = '', season = 1, episode = 1, lang = '', quality = '', proxyBase = '', forceRefresh = false } = {}) {
   const cleanImdb = /^tt\d+$/i.test(imdbId || '') ? imdbId.toLowerCase() : '';
   const normType = type === 'tv' || type === 'series' ? 'tv' : type === 'movie' ? 'movie' : '';
   const se = Math.max(1, Number(season) || 1);
@@ -439,8 +496,10 @@ export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', ye
   const key = `v1:${normType || 'any'}:${cleanImdb || ''}:${tmdbId || ''}:${normTitle(title)}:${yearOf(year)}:${se}:${ep}`;
 
   const resolveCore = async () => {
-    const cached = resolveCache.get(key);
-    if (cached) return cached;
+    if (!forceRefresh) {
+      const cached = resolveCache.get(key);
+      if (cached) return cached;
+    }
 
     let meta = null;
     if (!cleanImdb && tmdbId) {
@@ -450,7 +509,24 @@ export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', ye
     const wantType = normType || meta?.type || '';
     const wantTitle = title || meta?.title || '';
     const wantYear = yearOf(year) || meta?.year || 0;
+    const mapType = wantType === 'tv' ? 'tv' : 'movie';
     const root = baseUrl();
+
+    // Check MongoDB / L1 ProviderMapping before hitting upstream search
+    let mappingDoc = null;
+    if (!forceRefresh && (tmdbId || wantTitle)) {
+      mappingDoc = await getMapping({ tmdbId, title: wantTitle, year: wantYear, type: mapType, provider: 'hdplay4u' });
+      if (mappingDoc?.status === 'negative' && !cleanImdb) {
+        return { ok: false, provider: 'hdplay4u', reason: 'not_found', cached: true, servers: [], streams: [], languages: [], qualities: [] };
+      }
+    }
+
+    const isPinned = mappingDoc?.status === 'pinned';
+    const fromCache = Boolean(mappingDoc && (mappingDoc.status === 'pinned' || mappingDoc.status === 'ok') && (mappingDoc.keys?.watchPath || mappingDoc.keys?.imdbId));
+
+    if (isCircuitOpen('hdplay4u') && !fromCache) {
+      return { ok: false, provider: 'hdplay4u', reason: 'circuit_open', servers: [], streams: [], languages: [], qualities: [] };
+    }
 
     const buildWatchPath = (imdb) => (
       wantType === 'tv'
@@ -458,35 +534,69 @@ export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', ye
         : `/watch/${encodeURIComponent(imdb)}`
     );
 
-    let pageRes = null;
-    if (wantImdb) {
-      const candidate = await fetchSiteText(buildWatchPath(wantImdb)).catch(() => null);
-      if (candidate?.ok && candidate.text.includes('__PA_PLAY__')) {
-        pageRes = candidate;
+    const pathFromMapping = () => {
+      const wp = String(mappingDoc?.keys?.watchPath || '').trim();
+      const mi = String(mappingDoc?.keys?.imdbId || '').trim();
+      if (wp) {
+        if (wantType === 'tv' && !/\/s-\d+/i.test(wp)) {
+          return `${wp.replace(/\/+$/, '')}/s-${pad2(se)}/ep-${pad2(ep)}`;
+        }
+        return wp;
       }
-    }
+      return mi ? buildWatchPath(mi) : '';
+    };
 
-    // Search fallback when IMDb is missing or direct /watch/<imdb> 404s.
-    if (!pageRes && (wantTitle || wantImdb || tmdbId)) {
-      const queries = [...new Set([wantTitle, meta?.originalTitle, wantTitle.split(/:\s/)[0], wantImdb].filter((x) => x && x.length >= 2))];
-      for (const q of queries) {
-        const sr = await searchSite({ q, type: wantType, perPage: 30 }).catch(() => null);
-        const match = pickBestSearchMatch(sr?.items, { tmdbId, imdbId: wantImdb, title: wantTitle, year: wantYear, type: wantType });
-        if (match?.watch) {
-          let watchPath = match.watch;
-          if ((wantType === 'tv' || match.media_type === 'series') && !/\/s-\d+/i.test(watchPath)) {
-            watchPath = `${watchPath.replace(/\/+$/, '')}/s-${pad2(se)}/ep-${pad2(ep)}`;
-          }
-          const candidate = await fetchSiteText(watchPath).catch(() => null);
-          if (candidate?.ok && candidate.text.includes('__PA_PLAY__')) {
-            pageRes = candidate;
-            break;
+    let pageRes = null;
+    let usedMappedHit = false;
+    try {
+      const mappedPath = fromCache ? pathFromMapping() : '';
+      if (mappedPath) {
+        const candidate = await fetchSiteText(mappedPath).catch(() => null);
+        if (candidate?.ok && candidate.text.includes('__PA_PLAY__')) {
+          pageRes = candidate;
+          usedMappedHit = true;
+        } else if (!isPinned && wantTitle) {
+          // Saved non-pinned path 404d: mark stale and fall through to re-search
+          await reportMappingFailure({ tmdbId, title: wantTitle, year: wantYear, type: mapType, provider: 'hdplay4u', reason: 'mapped_path_missing', definitive: false }).catch(() => {});
+        }
+      }
+
+      if (!pageRes && wantImdb) {
+        const candidate = await fetchSiteText(buildWatchPath(wantImdb)).catch(() => null);
+        if (candidate?.ok && candidate.text.includes('__PA_PLAY__')) {
+          pageRes = candidate;
+        }
+      }
+
+      // Search fallback when IMDb is missing or direct /watch/<imdb> 404s.
+      if (!pageRes && (wantTitle || wantImdb || tmdbId)) {
+        const queries = [...new Set([wantTitle, meta?.originalTitle, wantTitle.split(/:\s/)[0], wantImdb].filter((x) => x && x.length >= 2))];
+        for (const q of queries) {
+          const sr = await searchSite({ q, type: wantType, perPage: 30 }).catch(() => null);
+          const match = pickBestSearchMatch(sr?.items, { tmdbId, imdbId: wantImdb, title: wantTitle, year: wantYear, type: wantType });
+          if (match?.watch) {
+            let watchPath = match.watch;
+            if ((wantType === 'tv' || match.media_type === 'series') && !/\/s-\d+/i.test(watchPath)) {
+              watchPath = `${watchPath.replace(/\/+$/, '')}/s-${pad2(se)}/ep-${pad2(ep)}`;
+            }
+            const candidate = await fetchSiteText(watchPath).catch(() => null);
+            if (candidate?.ok && candidate.text.includes('__PA_PLAY__')) {
+              pageRes = candidate;
+              break;
+            }
           }
         }
       }
+      if (pageRes) recordTransientSuccess('hdplay4u');
+    } catch (err) {
+      if (isTransientError(err)) recordTransientFailure('hdplay4u');
+      throw err;
     }
 
     if (!pageRes) {
+      if (tmdbId || wantTitle) {
+        reportMappingFailure({ tmdbId, title: wantTitle, year: wantYear, type: mapType, provider: 'hdplay4u', reason: 'not_found', definitive: false }).catch(() => {});
+      }
       const miss = { ok: false, provider: 'hdplay4u', reason: 'not_found', servers: [], streams: [], languages: [], qualities: [] };
       resolveCache.set(key, miss, 5 * 60_000);
       return miss;
@@ -581,17 +691,56 @@ export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', ye
       };
     }));
 
+    const resolvedTitle = paPlay.movie?.title || paSeries?.title || paPlay.item.show_title || paPlay.item.title || '';
+    const resolvedYear = yearOf(paPlay.movie?.release_date || paPlay.item.release_date || wantYear) || null;
+    const resolvedImdb = paPlay.item.imdb_id || paPlay.movie?.imdb_id || paSeries?.imdb_id || wantImdb;
+    const resolvedTmdb = Number(paPlay.item.tmdb_id || paPlay.movie?.tmdb_id || tmdbId || 0) || null;
+    const rawPathname = (() => { try { return new URL(pageRes.url).pathname; } catch { return ''; } })();
+    const canonicalWatchPath = isSeries ? rawPathname.replace(/\/s-\d+\/ep-\d+$/i, '') : rawPathname;
+
+    const mergedLangs = [...new Set(detailedStreams.flatMap((s) => (s.languages || []).map((l) => l.name || l.code).filter(Boolean)))];
+    const mergedQuals = [...new Set(detailedStreams.flatMap((s) => (s.qualities || []).map((q) => q.label || q.slug).filter(Boolean)))];
+
+    if (detailedStreams.length > 0 && (resolvedTmdb || resolvedTitle || wantTitle)) {
+      if (usedMappedHit && !forceRefresh && mappingDoc?.keys?.languages?.length) {
+        reportMappingSuccess({ tmdbId: resolvedTmdb || tmdbId, title: wantTitle || resolvedTitle, year: resolvedYear || wantYear || 0, type: isSeries ? 'tv' : 'movie', provider: 'hdplay4u' }).catch(() => {});
+      } else {
+        mappingDoc = await saveMapping({
+          tmdbId: resolvedTmdb || tmdbId || null,
+          title: wantTitle || resolvedTitle,
+          year: resolvedYear || wantYear || 0,
+          type: isSeries ? 'tv' : 'movie',
+          provider: 'hdplay4u',
+          keys: {
+            imdbId: resolvedImdb || '',
+            watchPath: canonicalWatchPath || '',
+            languages: mergedLangs,
+            qualities: mergedQuals,
+          },
+          matchedTitle: resolvedTitle || wantTitle,
+          matchedYear: resolvedYear,
+          matchScore: 1,
+          source: 'search',
+          status: isPinned ? 'pinned' : 'ok',
+          dubsChecked: true,
+        }).catch(() => mappingDoc);
+      }
+    }
+
     const out = {
       ok: detailedStreams.length > 0,
       provider: 'hdplay4u',
-      title: paPlay.movie?.title || paSeries?.title || paPlay.item.show_title || paPlay.item.title || '',
+      title: resolvedTitle,
       episodeTitle: episodeRecord?.title || paPlay.item.episode_title || '',
-      year: yearOf(paPlay.movie?.release_date || paPlay.item.release_date || wantYear) || null,
+      year: resolvedYear,
       type: isSeries ? 'tv' : 'movie',
-      imdbId: paPlay.item.imdb_id || paPlay.movie?.imdb_id || paSeries?.imdb_id || wantImdb,
-      tmdbId: Number(paPlay.item.tmdb_id || paPlay.movie?.tmdb_id || tmdbId || 0) || null,
+      imdbId: resolvedImdb,
+      tmdbId: resolvedTmdb,
       ...(isSeries ? { season: se, episode: ep } : {}),
       watchUrl: pageRes.url,
+      cached: fromCache,
+      pinned: isPinned,
+      lastSuccessAt: mappingDoc?.lastSuccessAt || null,
       skip: Array.isArray(paSkip?.items) ? paSkip.items : [],
       ...(isSeries ? { seasons: seasonSummary(paSeries) } : {}),
       streams: detailedStreams,

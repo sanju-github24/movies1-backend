@@ -40,6 +40,7 @@ const inFlight = new Map();                          // single-flight deduplicat
 const breakers = {
   moviebox: { failures: 0, openUntil: 0 },
   castle: { failures: 0, openUntil: 0 },
+  hdplay4u: { failures: 0, openUntil: 0 },
 };
 export function isCircuitOpen(provider) {
   const b = breakers[provider];
