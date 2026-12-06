@@ -830,12 +830,37 @@ router.get('/proxy', async (req, res) => {
         chunks.push(b);
       }
       const proxy = proxyBaseOf(req);
-      const wrap = (u) => {
-        try { return `${proxy}?url=${encodeURIComponent(new URL(u, finalUrl).href)}`; } catch { return u; }
+      const workerBase = (process.env.HDPLAY4U_SEGMENT_WORKER || 'https://jtv-proxy.sanjusanjay0444.workers.dev/').trim();
+      const rawText = Buffer.concat(chunks).toString('utf8');
+      const isMaster = /#EXT-X-(?:STREAM-INF|MEDIA):/.test(rawText);
+      const isSub = req.query.sub === '1';
+      const hasByterange = /#EXT-X-BYTERANGE:/i.test(rawText);
+
+      const wrapManifest = (u, extra = '') => {
+        try { return `${proxy}?url=${encodeURIComponent(new URL(u, finalUrl).href)}${extra}`; } catch { return u; }
       };
-      const rewritten = Buffer.concat(chunks).toString('utf8')
-        .replace(/URI="([^"]+)"/g, (_m, u) => `URI="${wrap(u)}"`)
-        .replace(/^([^#\r\n][^\r\n]*)\s*$/gm, (_m, u) => wrap(u.trim()));
+      const wrapSegment = (u) => {
+        try {
+          const abs = new URL(u, finalUrl).href;
+          // Offload video/audio segments to Cloudflare Worker so 0 bytes of bulk media traverse VPS/Render
+          if (isSub || !workerBase || hasByterange) return wrapManifest(abs);
+          return `${workerBase}?url=${encodeURIComponent(abs)}&ref=${encodeURIComponent(`${root}/`)}`;
+        } catch { return u; }
+      };
+
+      const rewritten = rawText.split(/\r?\n/).map((line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return line;
+        if (trimmed.startsWith('#EXT-X-MEDIA:')) {
+          const tag = /TYPE=SUBTITLES/i.test(trimmed) ? '&sub=1' : '';
+          return line.replace(/URI="([^"]+)"/g, (_m, u) => `URI="${wrapManifest(u, tag)}"`);
+        }
+        if (trimmed.startsWith('#')) {
+          return line.replace(/URI="([^"]+)"/g, (_m, u) => `URI="${isMaster ? wrapManifest(u) : wrapSegment(u)}"`);
+        }
+        return isMaster ? wrapManifest(trimmed) : wrapSegment(trimmed);
+      }).join('\n');
+
       res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
       res.setHeader('Cache-Control', 'no-store');
       return res.status(200).send(rewritten);
