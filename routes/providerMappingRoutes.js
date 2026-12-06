@@ -347,9 +347,20 @@ adminRouter.put('/pin', requireAdmin, async (req, res) => {
         return res.status(400).json({ success: false, message: 'HDPlay4u requires IMDb ID (e.g. tt38192494) or watchPath (e.g. /watch/tt38192494)' });
       }
       const cleanPath = String(watchPath).replace(/\/s-\d+\/ep-\d+$/i, '');
-      const languages = Array.isArray(req.body?.languages) ? req.body.languages : [];
-      const qualities = Array.isArray(req.body?.qualities) ? req.body.qualities : [];
-      keys = { imdbId, watchPath: cleanPath, languages, qualities };
+      let languages = Array.isArray(req.body?.languages) ? req.body.languages : [];
+      let qualities = Array.isArray(req.body?.qualities) ? req.body.qualities : [];
+      let seasons = Array.isArray(req.body?.seasons) ? req.body.seasons : [];
+      if (type === 'tv' && (!seasons.length || !languages.length)) {
+        try {
+          const probe = await resolveHdplay4u({ imdbId, tmdbId: tmdbId ? String(tmdbId) : '', title: matchedTitle, year: matchedYear || 0, type, season: 1, episode: 1, forceRefresh: true });
+          if (probe?.seasons) {
+            seasons = Object.values(probe.seasons).sort((a, b) => a.number - b.number).map((s) => `S${s.number} (${s.episodes.length} eps)`);
+          }
+          if (!languages.length && probe?.languages?.length) languages = probe.languages.map((l) => l.name || l.code).filter(Boolean);
+          if (!qualities.length && probe?.qualities?.length) qualities = probe.qualities.map((q) => q.label || q.slug).filter(Boolean);
+        } catch { /* non-fatal */ }
+      }
+      keys = { imdbId, watchPath: cleanPath, languages, qualities, seasons };
       dubsChecked = languages.length > 0;
     }
 

@@ -29,6 +29,7 @@ const providerMappingSchema = new mongoose.Schema({
     watchPath: { type: String, default: '' },
     languages: { type: [String], default: [] },
     qualities: { type: [String], default: [] },
+    seasons: { type: [String], default: [] }, // e.g. ["S1 (5 eps)", "S2 (6 eps)"]
   },
 
   // Match quality & provenance

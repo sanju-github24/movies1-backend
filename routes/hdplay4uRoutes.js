@@ -700,9 +700,13 @@ export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', ye
 
     const mergedLangs = [...new Set(detailedStreams.flatMap((s) => (s.languages || []).map((l) => l.name || l.code).filter(Boolean)))];
     const mergedQuals = [...new Set(detailedStreams.flatMap((s) => (s.qualities || []).map((q) => q.label || q.slug).filter(Boolean)))];
+    const seasonMap = isSeries ? seasonSummary(paSeries) : {};
+    const seasonLabels = Object.values(seasonMap)
+      .sort((a, b) => a.number - b.number)
+      .map((s) => `S${s.number} (${s.episodes.length} eps)`);
 
     if (detailedStreams.length > 0 && (resolvedTmdb || resolvedTitle || wantTitle)) {
-      if (usedMappedHit && !forceRefresh && mappingDoc?.keys?.languages?.length) {
+      if (usedMappedHit && !forceRefresh && mappingDoc?.keys?.languages?.length && (!isSeries || mappingDoc?.keys?.seasons?.length)) {
         reportMappingSuccess({ tmdbId: resolvedTmdb || tmdbId, title: wantTitle || resolvedTitle, year: resolvedYear || wantYear || 0, type: isSeries ? 'tv' : 'movie', provider: 'hdplay4u' }).catch(() => {});
       } else {
         mappingDoc = await saveMapping({
@@ -716,6 +720,7 @@ export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', ye
             watchPath: canonicalWatchPath || '',
             languages: mergedLangs,
             qualities: mergedQuals,
+            seasons: seasonLabels,
           },
           matchedTitle: resolvedTitle || wantTitle,
           matchedYear: resolvedYear,
