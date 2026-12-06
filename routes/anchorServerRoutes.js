@@ -6,25 +6,43 @@
 //   GET  /         { order:[key,...], movieboxSkipShort:boolean }   public
 //   PUT  /         { order?:[key,...], movieboxSkipShort?:boolean } admin only
 //
-// Keys: own, castle, moviebox, languages, singularity, bingr, filmu.
+// Keys: own, castle, moviebox, hdplay4u, languages, singularity, bingr, filmu.
 // =====================================================================
 import express from 'express';
 import mongoose from 'mongoose';
 import { requireAdmin, emailFrom } from './serverOrderRoutes.js';
 
-export const SERVER_KEYS = ['own', 'castle', 'moviebox', 'languages', 'singularity', 'bingr', 'filmu'];
-// Built-in order — Castle first, then MoviBox.
-const DEFAULT_ORDER = ['own', 'castle', 'moviebox', 'languages', 'singularity', 'bingr', 'filmu'];
+export const SERVER_KEYS = ['own', 'castle', 'moviebox', 'hdplay4u', 'languages', 'singularity', 'bingr', 'filmu'];
+// Built-in order — Castle first, then MoviBox, then HDPlay4u.
+const DEFAULT_ORDER = ['own', 'castle', 'moviebox', 'hdplay4u', 'languages', 'singularity', 'bingr', 'filmu'];
 
 const schema = new mongoose.Schema({
   _id: { type: String, default: 'anchorServers' },
   order: { type: [String], default: [] },
+  disabled: { type: [String], default: [] },
   movieboxSkipShort: { type: Boolean, default: false },
   updatedBy: { type: String, default: '' },
   updatedAt: { type: Date, default: Date.now },
 }, { versionKey: false });
 const AnchorServerConfig = mongoose.models.anchorServerConfig
   || mongoose.model('anchorServerConfig', schema);
+
+// Merge newly added SERVER_KEYS (neither enabled nor explicitly disabled in DB)
+// next to their predecessor in DEFAULT_ORDER (e.g. hdplay4u right after moviebox).
+export function effectiveOrder(doc) {
+  if (!doc?.order?.length) return [...DEFAULT_ORDER];
+  const order = [...new Set(doc.order.filter((k) => SERVER_KEYS.includes(k)))];
+  const disabled = new Set(Array.isArray(doc.disabled) ? doc.disabled : []);
+  for (let i = 0; i < DEFAULT_ORDER.length; i += 1) {
+    const key = DEFAULT_ORDER[i];
+    if (order.includes(key) || disabled.has(key)) continue;
+    const prev = DEFAULT_ORDER[i - 1];
+    const prevIdx = prev ? order.indexOf(prev) : -1;
+    if (prevIdx >= 0) order.splice(prevIdx + 1, 0, key);
+    else order.push(key);
+  }
+  return order.length ? order : [...DEFAULT_ORDER];
+}
 
 // Short in-memory cache so MovieBox resolvers don't hit MongoDB on every request,
 // invalidated immediately when the admin updates the setting.
@@ -53,7 +71,7 @@ router.get('/', async (_req, res) => {
   _skipShortCache = { value: movieboxSkipShort, at: Date.now() };
   res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
   res.json({
-    order: doc?.order?.length ? doc.order : DEFAULT_ORDER,
+    order: effectiveOrder(doc),
     keys: SERVER_KEYS,
     default: DEFAULT_ORDER,
     movieboxSkipShort,
@@ -69,8 +87,9 @@ router.put('/', requireAdmin, async (req, res) => {
   const by = String(await emailFrom(req) || '');
   const update = { updatedBy: by, updatedAt: new Date() };
   if (hasOrder) {
-    // keep only known keys, no duplicates
+    // keep only known keys, no duplicates, and remember explicitly disabled ones
     update.order = [...new Set(req.body.order.filter((k) => SERVER_KEYS.includes(k)))];
+    update.disabled = SERVER_KEYS.filter((k) => !update.order.includes(k));
   }
   if (hasSkip) {
     update.movieboxSkipShort = req.body.movieboxSkipShort;
@@ -80,7 +99,7 @@ router.put('/', requireAdmin, async (req, res) => {
     { $set: update },
     { upsert: true, new: true }
   ).lean();
-  const order = doc?.order?.length ? doc.order : DEFAULT_ORDER;
+  const order = effectiveOrder(doc);
   const movieboxSkipShort = !!doc?.movieboxSkipShort;
   _skipShortCache = { value: movieboxSkipShort, at: Date.now() };
   for (const fn of _cacheClearers) { try { fn(); } catch {} }

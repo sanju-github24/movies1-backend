@@ -49,6 +49,7 @@ import subsRouter from './routes/subsRoutes.js';
 import liveNowRouter from './routes/liveNowRoutes.js';
 import bingrRouter from './routes/bingrRoutes.js';
 import mbHlsRouter from './routes/mbHlsRoutes.js';
+import hdplay4uRouter from './routes/hdplay4uRoutes.js';
 import serverOrderRouter from './routes/serverOrderRoutes.js';
 import siteDomainRouter from './routes/siteDomainRoutes.js';
 import anchorServerRouter from './routes/anchorServerRoutes.js';
@@ -932,6 +933,7 @@ app.use('/api/subs', subsRouter);             // subtitles searched online (SubD
 app.use('/api/skip', skipRouter);             // intro / recap / credits timings, for Skip Intro and Next Episode
 app.use('/api/bingr', bingrRouter);           // bingr's direct servers, for AnchorHD after Singularity
 app.use('/api/mbhls', mbHlsRouter);           // MoviBox as one multi-audio HLS, segments straight off its CDN
+app.use('/api/hdplay4u', hdplay4uRouter);     // HDPlay4u (hdplay4u.tv): multi-language/quality HLS + proxy
 app.use('/api/server-order', serverOrderRouter); // a title's server order, arranged by the admin
 app.use('/api/site-domains', siteDomainRouter); // 1TamilMV / HDHub4u / India4Movies domains, changed by the admin
 app.use('/api/anchor-servers', anchorServerRouter); // AnchorHD player source order, changed by the admin

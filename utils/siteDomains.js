@@ -25,6 +25,8 @@ export const SITES = {
         test: '/', looks: /movibox|moviebox|aoneroom/i },
     tblasters: { name: '1TamilBlasters', env: 'TBLASTERS_BASE', fallback: 'https://www.1tamilblasters.blog',
         test: '/wp-json/wp/v2/posts?per_page=1&_fields=id', looks: /^\s*\[\s*\{\s*"id"/ },
+    hdplay4u: { name: 'HDPlay4u', env: 'HDPLAY4U_BASE', fallback: 'https://hdplay4u.tv',
+        test: '/api/search.php?q=dark&per_page=1', looks: /"ok"\s*:\s*true/ },
 };
 
 const schema = new mongoose.Schema({
