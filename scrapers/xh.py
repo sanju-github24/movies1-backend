@@ -10,9 +10,10 @@ import logging
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlencode, urljoin, urlsplit
+from urllib.parse import quote, urlencode, urljoin, urlsplit, urlunsplit
 
 # Ensure local .pydeps directory is importable even if invoked outside server.js
 _BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -23,6 +24,7 @@ if _PYDEPS_DIR.is_dir() and str(_PYDEPS_DIR) not in sys.path:
 import chompjs
 from base_api import BaseCore, make_iterator_config
 from base_api.modules.config import RuntimeConfig
+from base_api.modules.urls import FetchedText
 from selectolax.lexbor import LexborHTMLParser
 from xhamster_api import Client
 
@@ -30,13 +32,180 @@ from xhamster_api import Client
 logging.disable(logging.WARNING)
 
 XH_BASE = "https://xhamster.com"
+XH_MIRRORS = (
+    "https://xhamster.com",
+    "https://xhamster.desi",
+    "https://xhamster1.desi",
+    "https://xhamster19.com",
+    "https://xhamster2.com",
+    "https://xhamster43.com",
+    "https://ge.xhamster.com",
+)
+_XH_HOST_RE = re.compile(r"^(?:[a-z0-9-]+\.)?xhamster(?:\d*\.(?:com|desi)|\.desi|\.com)$", re.I)
+_ORIGIN_CACHE_PATH = Path("/tmp/xh_working_origin_v1.json")
+_ORIGIN_CACHE_TTL_SEC = 20 * 60
+
+
+def _is_xh_web_url(url: str) -> bool:
+    try:
+        host = (urlsplit(str(url)).hostname or "").lower()
+        return bool(host and _XH_HOST_RE.match(host))
+    except Exception:
+        return False
+
+
+def _rewrite_xh_origin(url: str, origin: str) -> str:
+    if not origin or not _is_xh_web_url(url):
+        return url
+    target = urlsplit(origin)
+    parsed = urlsplit(url)
+    return urlunsplit((target.scheme, target.netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+def _canonical_xh_url(url: str) -> str:
+    return _rewrite_xh_origin(url, XH_BASE)
+
+
+def _read_cached_origin() -> str:
+    try:
+        if not _ORIGIN_CACHE_PATH.is_file():
+            return ""
+        data = json.loads(_ORIGIN_CACHE_PATH.read_text(encoding="utf-8"))
+        origin = str(data.get("origin") or "").rstrip("/")
+        ts = float(data.get("ts") or 0)
+        if origin and (time.time() - ts) < _ORIGIN_CACHE_TTL_SEC:
+            return origin
+    except Exception:
+        pass
+    return ""
+
+
+def _write_cached_origin(origin: str) -> None:
+    try:
+        if not origin:
+            return
+        _ORIGIN_CACHE_PATH.write_text(
+            json.dumps({"origin": origin.rstrip("/"), "ts": time.time()}),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def _clear_cached_origin(origin: str) -> None:
+    try:
+        if _read_cached_origin() == origin.rstrip("/"):
+            _ORIGIN_CACHE_PATH.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _should_failover_error(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    if status in (404, 410):
+        return False
+    msg = str(exc).lower()
+    if "http 404" in msg or "http 410" in msg or "resource gone" in msg:
+        return False
+    return True
+
+
+class ResilientXhCore(BaseCore):
+    """Wraps BaseCore to transparently rotate across unblocked xHamster mirrors and HTTP/1.1."""
+
+    def __init__(self, rc: RuntimeConfig) -> None:
+        super().__init__(rc)
+        self.active_origin: str = _read_cached_origin() or (os.environ.get("XH_BASE") or "").strip().rstrip("/") or XH_BASE
+        self.dead_origins: set[str] = set()
+        self._tried_h1_fallback = False
+
+    def _candidate_origins(self) -> list[str]:
+        ordered: list[str] = []
+        env_base = (os.environ.get("XH_BASE") or "").strip().rstrip("/")
+        cached = _read_cached_origin()
+        for cand in (env_base, cached, self.active_origin, *XH_MIRRORS):
+            if cand and cand not in ordered and cand not in self.dead_origins:
+                ordered.append(cand)
+        return ordered or [XH_BASE]
+
+    async def _reset_session(self, *, http_version: str | None = None, doh: str | None = None) -> None:
+        if self.session is not None:
+            try:
+                await self.session.close()
+            except Exception:
+                pass
+            self.session = None
+        if http_version:
+            self.configuration.http_version = http_version
+        if doh is not None:
+            self.configuration.dns_over_https = doh
+        self.initialize_session()
+
+    async def request(self, url: str, **kwargs: Any):
+        if not _is_xh_web_url(url):
+            return await super().request(url, **kwargs)
+
+        orig_headers = dict(kwargs.get("headers") or {})
+        last_exc: Exception | None = None
+
+        for attempt_mode in ("primary", "http1_fallback"):
+            if attempt_mode == "http1_fallback":
+                if self._tried_h1_fallback:
+                    break
+                self._tried_h1_fallback = True
+                self.dead_origins.clear()
+                doh_url = (os.environ.get("XH_DOH_URL") or "https://cloudflare-dns.com/dns-query").strip()
+                await self._reset_session(http_version="v1", doh=doh_url)
+
+            for origin in self._candidate_origins():
+                target_url = _rewrite_xh_origin(url, origin)
+                req_headers = dict(orig_headers)
+                if "Referer" in req_headers:
+                    req_headers["Referer"] = _rewrite_xh_origin(req_headers["Referer"], origin)
+                if "Origin" in req_headers:
+                    req_headers["Origin"] = origin
+                call_kwargs = {**kwargs}
+                if req_headers:
+                    call_kwargs["headers"] = req_headers
+
+                try:
+                    resp = await super().request(target_url, **call_kwargs)
+                    self.active_origin = origin
+                    _write_cached_origin(origin)
+                    return resp
+                except Exception as exc:
+                    last_exc = exc
+                    if not _should_failover_error(exc):
+                        # HTTP 404/410 from a reachable origin proves this mirror is healthy
+                        self.active_origin = origin
+                        _write_cached_origin(origin)
+                        raise
+                    self.dead_origins.add(origin)
+                    _clear_cached_origin(origin)
+                    continue
+
+        assert last_exc is not None
+        raise last_exc
+
+    async def fetch_text(self, url: str, **kwargs: Any) -> str:
+        res = await super().fetch_text(url, **kwargs)
+        if isinstance(res, FetchedText) and _is_xh_web_url(getattr(res, "url", "")):
+            return FetchedText(res, url=_canonical_xh_url(res.url), headers=res.headers)
+        return res
 
 
 def _make_client() -> Client:
     rc = RuntimeConfig()
-    rc.request_attempts = 2
-    rc.timeout = 18
-    return Client(BaseCore(rc))
+    rc.request_attempts = 1
+    rc.timeout = 8
+    rc.ip_resolve = int(os.environ.get("XH_IPRESOLVE", os.environ.get("CURL_IPRESOLVE", "1")) or "1")
+    proxy = (os.environ.get("XH_PROXY") or os.environ.get("HTTPS_PROXY") or "").strip()
+    if proxy:
+        rc.proxy = proxy
+    doh = (os.environ.get("XH_DOH_URL") or "").strip()
+    if doh:
+        rc.dns_over_https = doh
+    return Client(ResilientXhCore(rc))
 
 
 def _extract_initials(html: str) -> dict[str, Any]:
@@ -69,10 +238,10 @@ def _abs_xh_url(url: str | None) -> str:
         return ""
     url = str(url).strip()
     if url.startswith("//"):
-        return f"https:{url}"
-    if url.startswith("/"):
-        return urljoin(XH_BASE, url)
-    return url
+        url = f"https:{url}"
+    elif url.startswith("/"):
+        url = urljoin(XH_BASE, url)
+    return _canonical_xh_url(url) if _is_xh_web_url(url) else url
 
 
 def _slug_from_url(url: str) -> str:
@@ -285,9 +454,11 @@ async def _prefer_h264_hls(client: Client, m3u8_url: str | None) -> tuple[str, s
     if ".av1.mp4.m3u8" in raw:
         candidate = raw.replace(".av1.mp4.m3u8", ".h264.mp4.m3u8")
         try:
+            ref = getattr(client.core, "active_origin", XH_BASE)
+            client.core.initialize_session()
             resp = await client.core.session.get(
                 candidate,
-                headers={"Referer": f"{XH_BASE}/"},
+                headers={"Referer": f"{ref}/"},
                 timeout=8,
             )
             if resp.status_code == 200 and "#EXTM3U" in (resp.text or ""):
@@ -298,9 +469,9 @@ async def _prefer_h264_hls(client: Client, m3u8_url: str | None) -> tuple[str, s
 
 
 async def cmd_video(client: Client, args: argparse.Namespace) -> dict[str, Any]:
-    url = _abs_xh_url(args.url)
-    if not url or "xhamster.com" not in url:
-        raise ValueError("A valid xhamster.com video/short URL is required")
+    url = _canonical_xh_url(_abs_xh_url(args.url))
+    if not url or not _is_xh_web_url(url):
+        raise ValueError("A valid xhamster URL is required")
 
     is_short = "/shorts/" in url or "/moments/" in url
     if is_short:
@@ -492,8 +663,8 @@ async def _open_profile(client: Client, target: str, requested_kind: str | None)
     raw = target.strip()
     candidates: list[tuple[str, str]] = []
     if raw.startswith("http"):
-        # Clean trailing /shorts or /videos from profile URL
-        cleaned = re.sub(r"/(?:shorts|moments|videos)/?$", "", raw.rstrip("/"))
+        # Canonicalize mirror domain -> xhamster.com & clean trailing /shorts or /videos
+        cleaned = _canonical_xh_url(re.sub(r"/(?:shorts|moments|videos)/?$", "", raw.rstrip("/")))
         k = _detect_profile_kind(cleaned, requested_kind)
         candidates.append((k, cleaned))
         # Fallbacks if URL slug redirects or exists under another entity type
@@ -503,6 +674,10 @@ async def _open_profile(client: Client, target: str, requested_kind: str | None)
                 alt_u = f"{XH_BASE}/{prefix}/{slug}"
                 if alt_u != cleaned:
                     candidates.append((alt_k, alt_u))
+            compact_slug = re.sub(r"[-_.]+", "", slug)
+            if compact_slug and compact_slug != slug:
+                for alt_k, prefix in (("creator", "creators"), ("pornstar", "pornstars"), ("channel", "channels")):
+                    candidates.append((alt_k, f"{XH_BASE}/{prefix}/{compact_slug}"))
     else:
         slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", raw.lower()).strip("-")
         order = (
@@ -512,6 +687,10 @@ async def _open_profile(client: Client, target: str, requested_kind: str | None)
         )
         for k, prefix in order:
             candidates.append((k, f"{XH_BASE}/{prefix}/{slug}"))
+        compact_slug = re.sub(r"[-_.]+", "", slug)
+        if compact_slug and compact_slug != slug:
+            for k, prefix in order:
+                candidates.append((k, f"{XH_BASE}/{prefix}/{compact_slug}"))
 
     last_err: Exception | None = None
     for k, u in candidates:

@@ -12,6 +12,7 @@ const VALID_DATE = new Set(["latest", "weekly", "monthly", "yearly"]);
 const VALID_PROD = new Set(["studios", "creators"]);
 const VALID_FPS = new Set(["30", "60"]);
 const VALID_DIR_KIND = new Set(["creators", "pornstars", "channels"]);
+const XH_URL_RE = /^https?:\/\/([a-z0-9-]+\.)?xhamster(?:\d*\.(?:com|desi)|\.desi|\.com)\//i;
 
 const cleanFlag = (v) => v === "1" || v === "true" || v === true;
 
@@ -69,12 +70,12 @@ router.get("/search", async (req, res) => {
 router.get("/video", async (req, res) => {
   try {
     const url = String(req.query.url || "").trim();
-    if (!url || !/^https?:\/\/([a-z0-9-]+\.)?xhamster\.com\//i.test(url)) {
-      return res.status(400).json({ ok: false, error: "Valid xhamster.com URL required" });
+    if (!url || !XH_URL_RE.test(url)) {
+      return res.status(400).json({ ok: false, error: "Valid xhamster URL required" });
     }
 
     const data = await remember(`video:${url}`, 5 * 60 * 1000, () =>
-      runXh(["video", "--url", url], 40000)
+      runXh(["video", "--url", url], 45000)
     );
     res.json(data);
   } catch (err) {
@@ -89,8 +90,8 @@ router.get("/profile", async (req, res) => {
     if (!target || target.length > 300) {
       return res.status(400).json({ ok: false, error: "Profile URL or handle required" });
     }
-    if (/^https?:\/\//i.test(target) && !/^https?:\/\/([a-z0-9-]+\.)?xhamster\.com\//i.test(target)) {
-      return res.status(400).json({ ok: false, error: "Profile URL must belong to xhamster.com" });
+    if (/^https?:\/\//i.test(target) && !XH_URL_RE.test(target)) {
+      return res.status(400).json({ ok: false, error: "Profile URL must belong to xhamster" });
     }
 
     const kind = ["auto", "creator", "pornstar", "channel"].includes(req.query.kind)
