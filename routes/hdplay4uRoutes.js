@@ -22,6 +22,7 @@
 
 import express from 'express';
 import { once } from 'node:events';
+import ProviderMapping from '../models/ProviderMapping.js';
 import { domainOf } from '../utils/siteDomains.js';
 import { TMDB_API_KEY } from './tmdbRoutes.js';
 import {
@@ -504,6 +505,14 @@ export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', ye
     if (!forceRefresh) {
       const cached = resolveCache.get(key);
       if (cached) return cached;
+      if (tmdbId) {
+        const cleanT = String(tmdbId).replace(/\D/g, '');
+        if (cleanT) {
+          const tmdbHit = resolveCache.get(`v1:${normType || 'any'}::${cleanT}:::0:${se}:${ep}`)
+            || (normType ? resolveCache.get(`v1:any::${cleanT}:::0:${se}:${ep}`) : undefined);
+          if (tmdbHit) return tmdbHit;
+        }
+      }
       if (cleanImdb) {
         const imdbHit = resolveCache.get(`v1:${normType || 'any'}:${cleanImdb}:::0:${se}:${ep}`);
         if (imdbHit) return imdbHit;
@@ -820,6 +829,10 @@ export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', ye
 
     if (out.ok) {
       resolveCache.set(key, out, RESOLVE_TTL_MS);
+      if (resolvedTmdb) {
+        resolveCache.set(`v1:${out.type}::${resolvedTmdb}:::0:${se}:${ep}`, out, RESOLVE_TTL_MS);
+        resolveCache.set(`v1:any::${resolvedTmdb}:::0:${se}:${ep}`, out, RESOLVE_TTL_MS);
+      }
       if (resolvedImdb) {
         resolveCache.set(`v1:${normType || 'any'}:${String(resolvedImdb).toLowerCase()}:::0:${se}:${ep}`, out, RESOLVE_TTL_MS);
       }
@@ -967,6 +980,18 @@ router.get('/resolve', async (req, res) => {
   }
 });
 
+// GET /api/hdplay4u/latest?pages=1 -> inspect parsed latest catalog from https://hdplay4u.tv/?cat=latest
+router.get('/latest', async (req, res) => {
+  try {
+    const pages = Math.min(5, Math.max(1, Number(req.query.pages) || 1));
+    const cards = await fetchLatestHdplay4uCards({ pages });
+    res.set('Cache-Control', 'public, max-age=300');
+    res.json({ ok: true, count: cards.length, items: cards });
+  } catch (err) {
+    res.status(502).json({ ok: false, items: [], error: String(err?.message || err) });
+  }
+});
+
 // GET /api/hdplay4u/search?q=...&type=movie|tv&lang=&genre=&page=1&per_page=30
 router.get('/search', async (req, res) => {
   try {
@@ -986,6 +1011,328 @@ router.get('/search', async (req, res) => {
     res.status(502).json({ ok: false, items: [], error: String(err?.message || err) });
   }
 });
+
+// ── Hourly latest catalog sync & auto-pinning (`https://hdplay4u.tv/?cat=latest`) ──
+const latestSyncStatus = {
+  running: false,
+  lastRunAt: null,
+  durationMs: 0,
+  found: 0,
+  pinned: 0,
+  alreadyPinned: 0,
+  warmed: 0,
+  failed: 0,
+  error: '',
+};
+
+export function getHdplay4uLatestSyncStatus() {
+  return { ...latestSyncStatus };
+}
+
+function decodeHtml(str = '') {
+  return String(str)
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#0*39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#(\d+);/g, (_m, n) => String.fromCharCode(Number(n)))
+    .trim();
+}
+
+function extractAttr(attrText, name) {
+  const m = String(attrText || '').match(new RegExp(`${name}="([^"]*)"`, 'i'));
+  return m ? decodeHtml(m[1]) : '';
+}
+
+export async function fetchLatestHdplay4uCards({ pages = 2 } = {}) {
+  const totalPages = Math.min(5, Math.max(1, Number(pages) || 2));
+  const seen = new Set();
+  const out = [];
+
+  for (let p = 1; p <= totalPages; p += 1) {
+    const pageUrl = p === 1 ? '/?cat=latest' : `/?cat=latest&page=${p}`;
+    const res = await fetchSiteText(pageUrl, 15000).catch(() => null);
+    if (!res?.ok || !res.text) break;
+
+    const cardRe = /<article\b([^>]*)>[\s\S]*?<a\b[^>]*class="poster-link"[^>]*href="(\/(?:watch|series)\/(tt\d+))"[^>]*aria-label="([^"]*)"/gi;
+    let match;
+    let matchedOnPage = 0;
+    while ((match = cardRe.exec(res.text)) !== null) {
+      matchedOnPage += 1;
+      const attrs = match[1] || '';
+      const rawWatchPath = match[2];
+      const imdbId = match[3].toLowerCase();
+      if (seen.has(imdbId)) continue;
+      seen.add(imdbId);
+
+      const type = rawWatchPath.startsWith('/series/') ? 'tv' : 'movie';
+      const title = extractAttr(attrs, 'data-title') || decodeHtml(match[4] || '');
+      const year = yearOf(extractAttr(attrs, 'data-year')) || 0;
+      const languages = extractAttr(attrs, 'data-langs')
+        .split(',')
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean);
+      const qStr = extractAttr(attrs, 'data-quality');
+      const qualities = qStr ? qStr.split(',').map((s) => s.trim()).filter(Boolean) : [];
+
+      out.push({
+        imdbId,
+        watchPath: rawWatchPath.replace(/\/s-\d+\/ep-\d+$/i, ''),
+        type,
+        title,
+        year,
+        languages,
+        qualities,
+      });
+    }
+    if (matchedOnPage === 0) break;
+  }
+  return out;
+}
+
+async function findTmdbByImdb(imdbId, typeHint = '') {
+  if (!/^tt\d+$/i.test(imdbId || '') || !TMDB_API_KEY) return null;
+  const cleanImdb = imdbId.toLowerCase();
+  const cacheKey = `find:${cleanImdb}`;
+  const cached = tmdbCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
+  try {
+    const r = await fetch(
+      `https://api.themoviedb.org/3/find/${cleanImdb}?api_key=${TMDB_API_KEY}&external_source=imdb_id`,
+      { signal: AbortSignal.timeout(10000) }
+    );
+    if (!r.ok) return null;
+    const d = await r.json();
+    const movieHit = Array.isArray(d?.movie_results) ? d.movie_results[0] : null;
+    const tvHit = Array.isArray(d?.tv_results) ? d.tv_results[0] : null;
+    const pick = typeHint === 'tv' ? (tvHit || movieHit) : (typeHint === 'movie' ? (movieHit || tvHit) : (movieHit || tvHit));
+    if (!pick?.id) {
+      tmdbCache.set(cacheKey, null, 15 * 60_000);
+      return null;
+    }
+    const kind = pick === tvHit ? 'tv' : 'movie';
+    const out = {
+      tmdbId: Number(pick.id),
+      type: kind,
+      title: pick.title || pick.name || '',
+      year: yearOf(pick.release_date || pick.first_air_date) || 0,
+    };
+    tmdbCache.set(cacheKey, out, TMDB_TTL_MS);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fetches latest titles from `https://hdplay4u.tv/?cat=latest`, resolves each
+ * new title's TMDB ID + languages + qualities + seasons, warms caches, and pins
+ * them in MongoDB (`ProviderMapping` with `status: 'pinned'`, `source: 'import'`)
+ * so first-time user requests resolve without search/TMDB latency.
+ */
+export async function syncLatestHdplay4u({ pages = 2, warmLimit = 20, force = false } = {}) {
+  return singleFlight('hdplay4u:sync-latest', async () => {
+    const startedAt = Date.now();
+    latestSyncStatus.running = true;
+    latestSyncStatus.error = '';
+    const stats = {
+      ok: true,
+      found: 0,
+      pinned: 0,
+      alreadyPinned: 0,
+      warmed: 0,
+      failed: 0,
+      durationMs: 0,
+    };
+
+    try {
+      const cards = await fetchLatestHdplay4uCards({ pages });
+      stats.found = cards.length;
+      if (!cards.length) {
+        stats.durationMs = Date.now() - startedAt;
+        Object.assign(latestSyncStatus, { ...stats, running: false, lastRunAt: new Date() });
+        return stats;
+      }
+
+      const imdbIds = cards.map((c) => c.imdbId);
+      const watchPaths = cards.map((c) => c.watchPath);
+      const existingDocs = await ProviderMapping.find({
+        provider: 'hdplay4u',
+        $or: [{ 'keys.imdbId': { $in: imdbIds } }, { 'keys.watchPath': { $in: watchPaths } }],
+      }).lean().catch(() => []);
+
+      const existingByImdb = new Map();
+      for (const doc of existingDocs) {
+        const di = String(doc?.keys?.imdbId || '').toLowerCase();
+        if (di) existingByImdb.set(di, doc);
+        const wpMatch = String(doc?.keys?.watchPath || '').match(/\/(tt\d+)/i);
+        if (wpMatch && !existingByImdb.has(wpMatch[1].toLowerCase())) {
+          existingByImdb.set(wpMatch[1].toLowerCase(), doc);
+        }
+      }
+
+      const processCard = async (card, idx) => {
+        const existing = existingByImdb.get(card.imdbId);
+        const isAlreadyCompletePin = Boolean(
+          existing
+          && existing.status === 'pinned'
+          && existing.tmdbId
+          && existing.keys?.watchPath
+          && existing.keys?.imdbId
+        );
+
+        if (isAlreadyCompletePin && !force) {
+          stats.alreadyPinned += 1;
+          // Keep top fresh titles warm in resolveCache without redundant Mongo writes
+          if (idx < warmLimit) {
+            const warmKey = `v1:${existing.type}::${existing.tmdbId}:::0:1:1`;
+            if (!resolveCache.get(warmKey)) {
+              const warmed = await resolveHdplay4u({
+                imdbId: card.imdbId,
+                tmdbId: String(existing.tmdbId),
+                title: existing.matchedTitle || card.title,
+                year: existing.matchedYear || card.year || 0,
+                type: existing.type || card.type,
+                season: 1,
+                episode: 1,
+              }).catch(() => null);
+              if (warmed?.ok) stats.warmed += 1;
+            }
+          }
+          return;
+        }
+
+        // Preserve manual admin pins untouched if somehow partial
+        if (existing?.status === 'pinned' && existing?.source === 'admin') {
+          stats.alreadyPinned += 1;
+          return;
+        }
+
+        // Lookup TMDB ID & metadata from hdplay4u search DB first, falling back to TMDB find
+        let tmdbId = existing?.tmdbId || null;
+        let searchItem = null;
+        if (!tmdbId || force) {
+          const sr = await searchSite({
+            q: card.imdbId,
+            type: card.type === 'tv' ? 'series' : 'movie',
+            perPage: 10,
+          }).catch(() => null);
+          searchItem = (sr?.items || []).find((it) => String(it?.imdb_id || '').toLowerCase() === card.imdbId)
+            || (sr?.items || [])[0]
+            || null;
+          if (searchItem?.tmdb_id) tmdbId = Number(searchItem.tmdb_id) || tmdbId;
+        }
+
+        let tmdbFallback = null;
+        if (!tmdbId) {
+          tmdbFallback = await findTmdbByImdb(card.imdbId, card.type);
+          if (tmdbFallback?.tmdbId) tmdbId = tmdbFallback.tmdbId;
+        }
+
+        const resolvedType = (searchItem?.media_type === 'series' || existing?.type === 'tv' || card.type === 'tv') ? 'tv' : 'movie';
+        const hintTitle = card.title || searchItem?.title || tmdbFallback?.title || existing?.matchedTitle || '';
+        const hintYear = card.year || yearOf(searchItem?.year || searchItem?.release_date) || tmdbFallback?.year || existing?.matchedYear || 0;
+
+        const out = await resolveHdplay4u({
+          imdbId: card.imdbId,
+          tmdbId: tmdbId ? String(tmdbId) : '',
+          title: hintTitle,
+          year: hintYear,
+          type: resolvedType,
+          season: 1,
+          episode: 1,
+          forceRefresh: true,
+        }).catch(() => null);
+
+        const finalTmdb = out?.tmdbId || tmdbId || null;
+        const finalTitle = out?.title || hintTitle;
+        const finalYear = out?.year || hintYear || null;
+        const finalType = out?.type || resolvedType;
+        if (!finalTmdb && !finalTitle) {
+          stats.failed += 1;
+          return;
+        }
+        if (!out?.ok && !searchItem && !finalTmdb) {
+          stats.failed += 1;
+          return;
+        }
+
+        const outLangs = out?.languages?.map((l) => l.name || l.code).filter(Boolean) || [];
+        const searchLangs = Array.isArray(searchItem?.langs) ? searchItem.langs : [];
+        const languages = outLangs.length ? outLangs : (searchLangs.length ? searchLangs : card.languages);
+
+        const outQuals = out?.qualities?.map((q) => q.label || q.slug).filter(Boolean) || [];
+        const searchQuals = Array.isArray(searchItem?.qualities) ? searchItem.qualities : [];
+        const qualities = outQuals.length ? outQuals : (searchQuals.length ? searchQuals : card.qualities);
+
+        const seasons = finalType === 'tv' && out?.seasons
+          ? Object.values(out.seasons).sort((a, b) => a.number - b.number).map((s) => `S${s.number} (${s.episodes.length} eps)`)
+          : (existing?.keys?.seasons || []);
+
+        const watchPath = (() => {
+          if (out?.watchUrl) {
+            try { return new URL(out.watchUrl).pathname.replace(/\/s-\d+\/ep-\d+$/i, ''); } catch { /* ignore */ }
+          }
+          return String(searchItem?.watch || card.watchPath).replace(/\/s-\d+\/ep-\d+$/i, '');
+        })();
+
+        await saveMapping({
+          tmdbId: finalTmdb,
+          title: finalTitle,
+          year: finalYear || 0,
+          type: finalType,
+          provider: 'hdplay4u',
+          keys: {
+            imdbId: card.imdbId,
+            watchPath,
+            languages,
+            qualities,
+            seasons,
+          },
+          matchedTitle: finalTitle,
+          matchedYear: finalYear,
+          matchScore: 1,
+          source: 'import',
+          status: 'pinned',
+          dubsChecked: languages.length > 0,
+        });
+        stats.pinned += 1;
+        if (out?.ok) stats.warmed += 1;
+      };
+
+      // Gentle concurrency of 2 to avoid rate-limiting hdplay4u / TMDB
+      let cursor = 0;
+      const workers = Array.from({ length: 2 }, async () => {
+        while (cursor < cards.length) {
+          const i = cursor;
+          cursor += 1;
+          await processCard(cards[i], i).catch(() => { stats.failed += 1; });
+          await new Promise((r) => setTimeout(r, 150));
+        }
+      });
+      await Promise.all(workers);
+
+      stats.durationMs = Date.now() - startedAt;
+      Object.assign(latestSyncStatus, { ...stats, running: false, lastRunAt: new Date() });
+      console.log(
+        `📌 HDPlay4u latest sync: found=${stats.found}, newlyPinned=${stats.pinned}, alreadyPinned=${stats.alreadyPinned}, warmed=${stats.warmed}, failed=${stats.failed} (${stats.durationMs}ms)`
+      );
+      return stats;
+    } catch (err) {
+      stats.ok = false;
+      stats.durationMs = Date.now() - startedAt;
+      Object.assign(latestSyncStatus, {
+        ...stats,
+        running: false,
+        lastRunAt: new Date(),
+        error: String(err?.message || err),
+      });
+      return stats;
+    }
+  });
+}
 
 router.options(['/proxy', '/master.m3u8', '/playlist.m3u8'], (_req, res) => {
   Object.entries(CORS_HEADERS).forEach(([k, v]) => res.setHeader(k, v));

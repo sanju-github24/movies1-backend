@@ -49,7 +49,7 @@ import subsRouter from './routes/subsRoutes.js';
 import liveNowRouter from './routes/liveNowRoutes.js';
 import bingrRouter from './routes/bingrRoutes.js';
 import mbHlsRouter from './routes/mbHlsRoutes.js';
-import hdplay4uRouter, { revalidateHdplay4uDoc } from './routes/hdplay4uRoutes.js';
+import hdplay4uRouter, { revalidateHdplay4uDoc, syncLatestHdplay4u } from './routes/hdplay4uRoutes.js';
 import serverOrderRouter from './routes/serverOrderRoutes.js';
 import siteDomainRouter from './routes/siteDomainRoutes.js';
 import anchorServerRouter from './routes/anchorServerRoutes.js';
@@ -5168,8 +5168,22 @@ app.get('/api/sports/live-check', async (req, res) => {
 app.listen(port, () => {
   console.log(`🚀 Server running on port ${port}`);
   console.log(`🎬 FilmiBeat RSS proxy → http://localhost:${port}/api/rss?feed=all`);
-  // Prewarm recent/popular MovieBox & Castle mappings into L1 on boot
+  // Prewarm recent/popular MovieBox, Castle & HDPlay4u mappings into L1 on boot
   prewarmMappings(500).catch(() => {});
+  // Fetch & pin latest HDPlay4u catalog (`https://hdplay4u.tv/?cat=latest`) on primary every 1 hour
+  if (isPrimary) {
+    setTimeout(() => {
+      syncLatestHdplay4u({ pages: 2, warmLimit: 20 }).catch(() => {});
+    }, 10_000).unref?.();
+    setInterval(() => {
+      syncLatestHdplay4u({ pages: 2, warmLimit: 20 }).catch(() => {});
+    }, 60 * 60_000).unref?.();
+  } else {
+    // Keep secondary instance L1 cache in sync with hourly primary pins
+    setInterval(() => {
+      prewarmMappings(500).catch(() => {});
+    }, 60 * 60_000).unref?.();
+  }
   // Periodic background sweep for stale or old (>14d) mappings
   setInterval(() => {
     runRevalidateSweep({ moviebox: revalidateMovieboxDoc, castle: revalidateCastleDoc, hdplay4u: revalidateHdplay4uDoc }).catch(() => {});

@@ -89,6 +89,7 @@ const cacheKeyOf = (lookupKey, provider) => `${provider}:${lookupKey}`;
 const dbReady = () => mongoose.connection?.readyState === 1;
 
 const REVALIDATE_MS = 14 * 86_400_000; // 14 days
+const PINNED_L1_TTL_MS = 65 * 60_000; // keep pinned titles warm in L1 across hourly syncs
 const NEGATIVE_STEPS_MS = [6 * 3600_000, 24 * 3600_000, 7 * 86_400_000];
 const negativeBackoffMs = (failCount) => NEGATIVE_STEPS_MS[Math.min(Math.max(0, failCount - 1), NEGATIVE_STEPS_MS.length - 1)];
 
@@ -205,6 +206,13 @@ export async function getMapping({ tmdbId, imdbId = '', title = '', year = 0, ty
     return null; // backoff expired — allow re-search
   }
 
+  if (doc.status === 'pinned') {
+    if (cKey) l1Mappings.set(cKey, doc, PINNED_L1_TTL_MS);
+    const docImdb = /^tt\d+$/i.test(String(doc.keys?.imdbId || '')) ? String(doc.keys.imdbId).toLowerCase() : cleanImdb;
+    if (docImdb) l1Mappings.set(`${provider}:imdb:${kType}:${docImdb}`, doc, PINNED_L1_TTL_MS);
+    return doc;
+  }
+
   if (cKey) l1Mappings.set(cKey, doc);
   const docImdb = /^tt\d+$/i.test(String(doc.keys?.imdbId || '')) ? String(doc.keys.imdbId).toLowerCase() : cleanImdb;
   if (docImdb) l1Mappings.set(`${provider}:imdb:${kType}:${docImdb}`, doc);
@@ -265,12 +273,13 @@ export async function saveMapping({
     { upsert: true, new: true }
   ).lean();
 
-  l1Mappings.set(cKey, doc);
-  if (docImdb) l1Mappings.set(`${provider}:imdb:${kType}:${docImdb}`, doc);
+  const l1Ttl = doc?.status === 'pinned' ? PINNED_L1_TTL_MS : undefined;
+  l1Mappings.set(cKey, doc, l1Ttl);
+  if (docImdb) l1Mappings.set(`${provider}:imdb:${kType}:${docImdb}`, doc, l1Ttl);
   // Also populate title L1 alias if saved by tmdbId + matchedTitle so title-only lookups hit immediately
   if (cleanTmdb && (title || matchedTitle)) {
     const altKey = cacheKeyOf(makeLookupKey({ tmdbId: null, title: title || matchedTitle, year: year || matchedYear || 0, type: kType }), provider);
-    l1Mappings.set(altKey, doc);
+    l1Mappings.set(altKey, doc, l1Ttl);
   }
   return doc;
 }
@@ -379,7 +388,14 @@ export async function prewarmMappings(limit = 500) {
       .limit(limit)
       .lean();
     for (const d of docs) {
-      l1Mappings.set(cacheKeyOf(d.lookupKey, d.provider), d);
+      const ttl = d.status === 'pinned' ? PINNED_L1_TTL_MS : undefined;
+      l1Mappings.set(cacheKeyOf(d.lookupKey, d.provider), d, ttl);
+      const docImdb = /^tt\d+$/i.test(String(d.keys?.imdbId || '')) ? String(d.keys.imdbId).toLowerCase() : '';
+      if (docImdb) l1Mappings.set(`${d.provider}:imdb:${d.type}:${docImdb}`, d, ttl);
+      if (d.tmdbId && d.matchedTitle) {
+        const altKey = cacheKeyOf(makeLookupKey({ tmdbId: null, title: d.matchedTitle, year: d.matchedYear || 0, type: d.type }), d.provider);
+        l1Mappings.set(altKey, d, ttl);
+      }
     }
     if (docs.length) console.log(`⚡ Prewarmed ${docs.length} provider mappings into L1 cache`);
     return docs.length;
