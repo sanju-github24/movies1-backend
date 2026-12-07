@@ -128,20 +128,21 @@ export const anchorSignalRouter = express.Router();
 // are warmed — uncached titles do zero upstream searches until Play is clicked.
 anchorSignalRouter.post('/warm', async (req, res) => {
   const tmdbId = /^\d{1,9}$/.test(String(req.body?.tmdbId || '')) ? String(req.body.tmdbId) : '';
+  const imdbId = /^tt\d+$/i.test(String(req.body?.imdbId || '').trim()) ? String(req.body.imdbId).trim().toLowerCase() : '';
   const type = req.body?.type === 'tv' ? 'tv' : 'movie';
   const title = String(req.body?.title || '').slice(0, 200).trim();
   const year = req.body?.year ? String(req.body.year).slice(0, 4) : '';
   const se = type === 'tv' ? String(Math.max(1, parseInt(req.body?.season, 10) || 1)) : '';
   const ep = type === 'tv' ? String(Math.max(1, parseInt(req.body?.episode, 10) || 1)) : '';
   const onlyIfCached = req.body?.onlyIfCached !== false;
-  if (!tmdbId && !title) return res.status(400).json({ ok: false, error: 'tmdbId or title required' });
+  if (!tmdbId && !imdbId && !title) return res.status(400).json({ ok: false, error: 'tmdbId, imdbId or title required' });
 
   if (!onlyIfCached) {
     res.json({ ok: true, hasCached: true, warming: true });
     Promise.allSettled([
       resolveMbHlsTitle({ tmdb: tmdbId, title, year: Number(year) || 0, type, se, ep }),
       title ? resolveCastle({ tmdbId, title, year, type, season: se || null, episode: ep || null }) : Promise.resolve(null),
-      resolveHdplay4u({ tmdbId, title, year: Number(year) || 0, type, season: se || 1, episode: ep || 1 }),
+      resolveHdplay4u({ imdbId, tmdbId, title, year: Number(year) || 0, type, season: se || 1, episode: ep || 1 }),
     ]).catch(() => {});
     return;
   }
@@ -150,7 +151,7 @@ anchorSignalRouter.post('/warm', async (req, res) => {
     const [mbDoc, csDoc, hdDoc] = await Promise.all([
       getMapping({ tmdbId, title, year: Number(year) || 0, type, provider: 'moviebox' }),
       getMapping({ tmdbId, title, year: Number(year) || 0, type, provider: 'castle' }),
-      getMapping({ tmdbId, title, year: Number(year) || 0, type, provider: 'hdplay4u' }),
+      getMapping({ tmdbId, imdbId, title, year: Number(year) || 0, type, provider: 'hdplay4u' }),
     ]);
     const mbHit = Boolean(mbDoc && (mbDoc.status === 'pinned' || mbDoc.status === 'ok') && mbDoc.keys?.subjectId);
     const csHit = Boolean(csDoc && (csDoc.status === 'pinned' || csDoc.status === 'ok') && csDoc.keys?.movieId);

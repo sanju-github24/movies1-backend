@@ -153,19 +153,30 @@ export function clearCachedStreamsForPrefix(prefix) {
 }
 
 // ── Core L1 -> L2 -> Single-flight lookup & save ────────────────────────────
-export async function getMapping({ tmdbId, title = '', year = 0, type = 'movie', provider }) {
+export async function getMapping({ tmdbId, imdbId = '', title = '', year = 0, type = 'movie', provider }) {
   const kType = type === 'tv' ? 'tv' : 'movie';
   const cleanTmdb = Number(String(tmdbId || '').replace(/\D/g, '')) || null;
-  const lookupKey = makeLookupKey({ tmdbId: cleanTmdb, title, year, type: kType });
-  const cKey = cacheKeyOf(lookupKey, provider);
+  const cleanImdb = /^tt\d+$/i.test(String(imdbId || '').trim()) ? String(imdbId).trim().toLowerCase() : '';
+  const hasPrimaryKey = Boolean(cleanTmdb || title);
+  const lookupKey = hasPrimaryKey ? makeLookupKey({ tmdbId: cleanTmdb, title, year, type: kType }) : '';
+  const cKey = lookupKey ? cacheKeyOf(lookupKey, provider) : '';
+  const imdbCacheKey = cleanImdb ? `${provider}:imdb:${kType}:${cleanImdb}` : '';
 
-  const l1 = l1Mappings.get(cKey);
-  if (l1 !== undefined) return l1;
+  if (cKey) {
+    const l1 = l1Mappings.get(cKey);
+    if (l1 !== undefined) return l1;
+  }
+  if (imdbCacheKey) {
+    const l1Imdb = l1Mappings.get(imdbCacheKey);
+    if (l1Imdb !== undefined) return l1Imdb;
+  }
 
   if (!dbReady()) return null;
   await ensureSeededMappings();
 
-  let doc = await ProviderMapping.findOne({ lookupKey, provider }).lean().catch(() => null);
+  let doc = lookupKey
+    ? await ProviderMapping.findOne({ lookupKey, provider }).lean().catch(() => null)
+    : null;
   // Also fallback to title key if queried by tmdbId and previously saved by title (or vice versa)
   if (!doc && cleanTmdb && title) {
     const titleKey = makeLookupKey({ tmdbId: null, title, year, type: kType });
@@ -179,18 +190,24 @@ export async function getMapping({ tmdbId, title = '', year = 0, type = 'movie',
       ).catch(() => {});
     }
   }
+  // Fallback by IMDb ID (e.g., HDPlay4u lookups passing only imdb=tt...)
+  if (!doc && cleanImdb) {
+    doc = await ProviderMapping.findOne({ provider, type: kType, 'keys.imdbId': cleanImdb }).lean().catch(() => null);
+  }
   if (!doc) return null;
 
   if (doc.status === 'negative') {
     if (doc.negativeUntil && new Date(doc.negativeUntil).getTime() > Date.now()) {
       const ttl = Math.min(30 * 60_000, new Date(doc.negativeUntil).getTime() - Date.now());
-      l1Mappings.set(cKey, doc, ttl);
+      if (cKey) l1Mappings.set(cKey, doc, ttl);
       return doc;
     }
     return null; // backoff expired — allow re-search
   }
 
-  l1Mappings.set(cKey, doc);
+  if (cKey) l1Mappings.set(cKey, doc);
+  const docImdb = /^tt\d+$/i.test(String(doc.keys?.imdbId || '')) ? String(doc.keys.imdbId).toLowerCase() : cleanImdb;
+  if (docImdb) l1Mappings.set(`${provider}:imdb:${kType}:${docImdb}`, doc);
   return doc;
 }
 
@@ -203,11 +220,13 @@ export async function saveMapping({
   const cleanTmdb = Number(String(tmdbId || '').replace(/\D/g, '')) || null;
   const lookupKey = makeLookupKey({ tmdbId: cleanTmdb, title, year, type: kType });
   const cKey = cacheKeyOf(lookupKey, provider);
+  const docImdb = /^tt\d+$/i.test(String(keys?.imdbId || '')) ? String(keys.imdbId).toLowerCase() : '';
   const now = new Date();
 
   if (!dbReady()) {
     const mem = { lookupKey, tmdbId: cleanTmdb, type: kType, provider, keys, matchedTitle, matchedYear, matchScore, source, status, verifiedAt: now, dubsCheckedAt: dubsChecked ? now : null };
     l1Mappings.set(cKey, mem);
+    if (docImdb) l1Mappings.set(`${provider}:imdb:${kType}:${docImdb}`, mem);
     return mem;
   }
 
@@ -215,10 +234,11 @@ export async function saveMapping({
   // Never auto-overwrite an admin-pinned mapping
   if (existing && existing.status === 'pinned' && source !== 'admin') {
     l1Mappings.set(cKey, existing);
+    if (docImdb) l1Mappings.set(`${provider}:imdb:${kType}:${docImdb}`, existing);
     return existing;
   }
 
-  const prev = existing?.keys && (existing.keys.subjectId || existing.keys.movieId) && existing.status !== 'negative'
+  const prev = existing?.keys && (existing.keys.subjectId || existing.keys.movieId || existing.keys.watchPath || existing.keys.imdbId) && existing.status !== 'negative'
     ? existing.keys
     : existing?.previous || null;
 
@@ -246,6 +266,12 @@ export async function saveMapping({
   ).lean();
 
   l1Mappings.set(cKey, doc);
+  if (docImdb) l1Mappings.set(`${provider}:imdb:${kType}:${docImdb}`, doc);
+  // Also populate title L1 alias if saved by tmdbId + matchedTitle so title-only lookups hit immediately
+  if (cleanTmdb && (title || matchedTitle)) {
+    const altKey = cacheKeyOf(makeLookupKey({ tmdbId: null, title: title || matchedTitle, year: year || matchedYear || 0, type: kType }), provider);
+    l1Mappings.set(altKey, doc);
+  }
   return doc;
 }
 
