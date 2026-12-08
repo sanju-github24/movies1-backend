@@ -17,6 +17,7 @@
 // plays with no account) there is no sign. We call as a guest.
 import crypto from 'crypto';
 import axios from 'axios';
+import { fetchAsVtt, sendVttResponse, isAllowedSubtitleUrl } from '../utils/subtitleVtt.js';
 import {
   getMapping, saveMapping, updateMappingKeys, reportMappingFailure, reportMappingSuccess,
   needsRevalidation, singleFlight, makeLookupKey, isTransientError,
@@ -420,7 +421,20 @@ function playTargets(det, episode) {
   const res = (ep.videos || []).map((v) => ({
     resolution: v.resolution, label: v.resolutionDescription, premium: !!v.premiumProPermission,
   })).sort((a, b) => (b.resolution || 0) - (a.resolution || 0));
-  return { episodeId: String(ep.id), langs, res };
+  const rawSubs = (Array.isArray(ep.subtitles) && ep.subtitles.length)
+    ? ep.subtitles
+    : (Array.isArray(det.subtitles) ? det.subtitles : []);
+  const subtitles = rawSubs
+    .filter((s) => s?.url && /^https?:\/\//i.test(String(s.url)))
+    .map((s) => ({
+      id: s.languageId != null ? String(s.languageId) : '',
+      lang: String(s.abbreviate || '').toLowerCase().trim(),
+      name: String(s.title || s.abbreviate || 'Subtitle').trim(),
+      isDefault: !!s.isDefault,
+      isAI: !!s.isAI,
+      rawUrl: encodeURI(String(s.url).trim()),
+    }));
+  return { episodeId: String(ep.id), langs, res, subtitles };
 }
 
 // For a series, each season is its own movieId. Given the parent detail and a
@@ -610,11 +624,27 @@ export async function resolveCastle({
       for (const s of servers) s.label = det.firstLanguage || 'Castle';
     }
 
+    const seenSub = new Set();
+    const subtitles = (tgt.subtitles || []).filter((s) => {
+      const k = `${s.lang}|${s.name.toLowerCase()}`;
+      if (seenSub.has(k)) return false;
+      seenSub.add(k);
+      return true;
+    }).map((s) => ({
+      id: s.id,
+      lang: s.lang,
+      name: s.name,
+      isDefault: s.isDefault,
+      isAI: s.isAI,
+      url: `/api/castle/sub?url=${encodeURIComponent(s.rawUrl)}`,
+    }));
+
     const result = {
       ok: servers.length > 0,
       movieId,
       title: det.title,
       languages: tgt.langs,
+      ...(subtitles.length ? { subtitles } : {}),
       servers,
       cached: fromCache,
       pinned: isPinned,
@@ -696,5 +726,22 @@ export async function searchCastleCandidates(keyword, { withDetails = true } = {
   return list;
 }
 
+const CASTLE_SUB_HOST_RE = /(?:^|\.)(?:fhxod\.com|hsxcon\.com|castle[\w-]*\.[a-z]+)$/i;
+
+// GET /api/castle/sub?url=... -> proxies Castle .vtt/.srt with CORS * and VTT normalization
+export const subtitleProxy = async (req, res) => {
+  const rawUrl = String(req.query.url || '').trim();
+  const isVttExt = /\.(?:vtt|srt)(?:\?|$)/i.test(rawUrl);
+  if (!isAllowedSubtitleUrl(rawUrl, isVttExt ? null : CASTLE_SUB_HOST_RE)) {
+    return res.status(400).send('Invalid subtitle URL');
+  }
+  try {
+    const vtt = await fetchAsVtt(rawUrl);
+    sendVttResponse(res, vtt);
+  } catch (err) {
+    res.status(502).send(`Subtitle fetch failed: ${err.message}`);
+  }
+};
+
 export { detail as castleDetail };
-export default { resolve, resolveCastle, revalidateCastleDoc, searchCastleCandidates };
+export default { resolve, resolveCastle, revalidateCastleDoc, searchCastleCandidates, subtitleProxy };

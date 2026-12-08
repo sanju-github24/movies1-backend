@@ -38,7 +38,7 @@ import phRouter from './routes/phRoutes.js';
 import trendingRouter from './routes/trendingRoutes.js';
 import { events as cricfyEvents } from './controllers/cricfyController.js';
 import { resolve as netmirrorResolve } from './controllers/netmirrorController.js';
-import { resolve as castleResolve, revalidateCastleDoc } from './controllers/castleController.js';
+import { resolve as castleResolve, revalidateCastleDoc, subtitleProxy as castleSubtitle } from './controllers/castleController.js';
 import bollyflixRouter from './routes/bollyflixRoutes.js';
 import hdhubRouter from './routes/hdhubRoutes.js';
 import freshRouter, { freshItems } from './routes/freshRoutes.js';
@@ -929,6 +929,7 @@ app.use('/api/live-now', liveNowRouter);      // admin-added lives, and the nigh
 app.get('/api/cricfy/events', cricfyEvents);  // Cricfy live match events for the /sports page
 app.get('/api/netmirror/:tmdbId', netmirrorResolve);  // NetMirror (net27) top-2 mp4 fallback for the movie player
 app.get('/api/castle/resolve', castleResolve);  // Castle (IndiaA) CDN-direct HLS fallback for the movie player
+app.get('/api/castle/sub', castleSubtitle);     // CORS-safe WebVTT proxy for Castle subtitle files
 app.use('/api/subs', subsRouter);             // subtitles searched online (SubDL), as VTT for the player
 app.use('/api/skip', skipRouter);             // intro / recap / credits timings, for Skip Intro and Next Episode
 app.use('/api/bingr', bingrRouter);           // bingr's direct servers, for AnchorHD after Singularity

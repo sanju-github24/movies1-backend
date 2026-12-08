@@ -38,6 +38,8 @@ import {
     getMapping, saveMapping, reportMappingSuccess, reportMappingFailure,
     singleFlight, isCircuitOpen,
 } from '../utils/providerCache.js';
+import { domainOf } from '../utils/siteDomains.js';
+import { fetchAsVtt, sendVttResponse, isAllowedSubtitleUrl } from '../utils/subtitleVtt.js';
 import { TMDB_API_KEY } from './tmdbRoutes.js';
 
 const router = express.Router();
@@ -139,13 +141,154 @@ async function signedFolder(subjectId, se, ep, forceRefresh = false) {
                 base: s.url.replace(/[^/]+$/, ''),
                 q: `Policy=${c['CloudFront-Policy']}&Signature=${c['CloudFront-Signature']}&Key-Pair-Id=${c['CloudFront-Key-Pair-Id']}`,
                 expMs,
+                streamId: String(s.id || d.data?.resources?.[0]?.resourceId || ''),
             };
         }
     }
-    if (!value && mp4.length) value = { mp4, mpd: null, expMs: Date.now() + 6 * 3600e3 };
+    if (!value && mp4.length) {
+        value = {
+            mp4,
+            mpd: null,
+            expMs: Date.now() + 6 * 3600e3,
+            streamId: String(d.data?.streams?.[0]?.id || d.data?.resources?.[0]?.resourceId || ''),
+        };
+    }
     folders.set(k, { at: Date.now(), value });
     if (folders.size > 3000) folders.delete(folders.keys().next().value);
     return value;
+}
+
+// ── MovieBox captions (H5 API -> .srt -> WebVTT) ────────────────────────
+const MB_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
+const mbCaptionsCache = new Map(); // "subjectId|se|ep|streamId" -> { at, list }
+const mbGuestByOrigin = new Map(); // origin -> { token, at }
+
+const mbClientToken = () => {
+    const t = Math.floor(Date.now() / 1000);
+    return `${t},${crypto.createHash('md5').update(String(t).split('').reverse().join('')).digest('hex')}`;
+};
+
+let mbWorkingH5Origin = '';
+function mbH5Origins() {
+    let fromDomain = '';
+    try { fromDomain = domainOf('movibox'); } catch { /* ignore */ }
+    return [...new Set([mbWorkingH5Origin, 'https://moviebox.ph', fromDomain, 'https://movibox.net', 'https://h5.aoneroom.com'].filter(Boolean))];
+}
+
+function normalizeCaptionLang(code = '') {
+    const low = String(code || '').toLowerCase().trim();
+    if (!low) return 'und';
+    if (low === 'in_id') return 'id';
+    if (low === 'fil') return 'tl';
+    return low;
+}
+
+export async function fetchMovieboxCaptions({ subjectId, detailPath = '', streamId = '', se = '', ep = '' }) {
+    if (!subjectId) return [];
+    const ck = `${subjectId}|${se || 0}|${ep || 0}|${streamId || ''}`;
+    const hit = mbCaptionsCache.get(ck);
+    if (hit && Date.now() - hit.at < 6 * 3600e3) return hit.list;
+
+    return singleFlight(`mb:cap:${ck}`, async () => {
+        let caps = [];
+        for (const base of mbH5Origins()) {
+            try {
+                const host = new URL(base).host;
+                let g = mbGuestByOrigin.get(base);
+                if (!g?.token || Date.now() - g.at > 4 * 3600e3) {
+                    const hr = await fetch(`${base}/wefeed-h5api-bff/home?host=${encodeURIComponent(host)}`, {
+                        headers: {
+                            Accept: 'application/json',
+                            'User-Agent': MB_UA,
+                            'X-Client-Info': JSON.stringify({ timezone: 'Asia/Kolkata' }),
+                            'X-Request-Lang': 'en',
+                            Origin: base,
+                            Referer: `${base}/`,
+                            'X-Client-Token': mbClientToken(),
+                        },
+                        signal: AbortSignal.timeout(5000),
+                    });
+                    const xUser = hr.headers.get('x-user');
+                    if (xUser) {
+                        try {
+                            const t = JSON.parse(xUser).token;
+                            if (t) { g = { token: t, at: Date.now() }; mbGuestByOrigin.set(base, g); }
+                        } catch { /* ignore */ }
+                    }
+                }
+                const refPath = detailPath ? `/movies/${detailPath}?id=${subjectId}` : '/';
+                const hdrs = {
+                    Accept: 'application/json',
+                    'User-Agent': MB_UA,
+                    'X-Client-Info': JSON.stringify({ timezone: 'Asia/Kolkata' }),
+                    'X-Request-Lang': 'en',
+                    Origin: base,
+                    Referer: `${base}${refPath}`,
+                    ...(g?.token ? { Authorization: `Bearer ${g.token}` } : { 'X-Client-Token': mbClientToken() }),
+                };
+
+                const askCaption = async (idVal) => {
+                    if (!idVal) return null;
+                    const qs = new URLSearchParams({
+                        format: 'MP4',
+                        id: String(idVal),
+                        subjectId: String(subjectId),
+                        ...(detailPath ? { detail_path: String(detailPath) } : {}),
+                    });
+                    return fetch(`${base}/wefeed-h5api-bff/subject/caption?${qs}`, {
+                        headers: hdrs,
+                        signal: AbortSignal.timeout(6000),
+                    }).then((r) => r.json()).catch(() => null);
+                };
+
+                let cr = streamId ? await askCaption(streamId) : null;
+                if (!cr || cr.code !== 0 || !cr?.data?.captions?.length) {
+                    // H5 caption endpoint requires H5 /subject/play stream id (TV API id may differ or yield empty list)
+                    const pr = await fetch(
+                        `${base}/wefeed-h5api-bff/subject/play?subjectId=${encodeURIComponent(subjectId)}&se=${se || 0}&ep=${ep || 0}&detailPath=${encodeURIComponent(detailPath || '')}&streamSignType=1`,
+                        { headers: hdrs, signal: AbortSignal.timeout(6000) }
+                    ).then((r) => r.json()).catch(() => null);
+                    if (Array.isArray(pr?.data?.captions) && pr.data.captions.length) {
+                        caps = pr.data.captions;
+                        mbWorkingH5Origin = base;
+                        break;
+                    }
+                    const h5Id = String(pr?.data?.streams?.[0]?.id || pr?.data?.dash?.[0]?.id || pr?.data?.hls?.[0]?.id || '');
+                    if (h5Id && h5Id !== String(streamId)) {
+                        cr = await askCaption(h5Id);
+                    }
+                }
+                if (cr?.code === 0 && cr?.data?.captions?.length) {
+                    caps = cr.data.captions;
+                    mbWorkingH5Origin = base;
+                    break;
+                }
+            } catch { /* try next H5 origin */ }
+        }
+
+        const seen = new Set();
+        const out = [];
+        for (const c of caps || []) {
+            if (!c?.url || !/^https?:\/\//i.test(String(c.url))) continue;
+            const lang = normalizeCaptionLang(c.lan || c.lang || '');
+            const name = String(c.lanName || LANG[lang] || ISO1[lang] || lang.toUpperCase() || 'Subtitle').trim();
+            const k = `${lang}|${name.toLowerCase()}`;
+            if (seen.has(k)) continue;
+            seen.add(k);
+            out.push({
+                id: String(c.id || ''),
+                lang,
+                name,
+                url: String(c.url).trim(),
+            });
+        }
+        // Put English first when available
+        out.sort((a, b) => Number(b.lang === 'en') - Number(a.lang === 'en'));
+
+        mbCaptionsCache.set(ck, { at: Date.now(), list: out });
+        if (mbCaptionsCache.size > 2000) mbCaptionsCache.delete(mbCaptionsCache.keys().next().value);
+        return out;
+    }).catch(() => []);
 }
 
 // ── DASH → segment lists ───────────────────────────────────────────────
@@ -249,7 +392,13 @@ async function findVersions({ tmdb, title, year, type, forceRefresh = false }) {
             if (!forceRefresh && dubs.length) {
                 return {
                     title: doc.matchedTitle || title,
-                    versions: dubs.map((d) => ({ subjectId: String(d.subjectId), language: d.language || '', code: d.code || '', original: !!d.original })),
+                    versions: dubs.map((d) => ({
+                        subjectId: String(d.subjectId),
+                        detailPath: String(d.detailPath || doc.keys?.detailPath || ''),
+                        language: d.language || '',
+                        code: d.code || '',
+                        original: !!d.original,
+                    })),
                     cached: true,
                     pinned: true,
                     lastSuccessAt: doc.lastSuccessAt || null,
@@ -267,7 +416,13 @@ async function findVersions({ tmdb, title, year, type, forceRefresh = false }) {
             }
             return {
                 title: doc.matchedTitle || title,
-                versions: dubs.map((d) => ({ subjectId: String(d.subjectId), language: d.language || '', code: d.code || '', original: !!d.original })),
+                versions: dubs.map((d) => ({
+                    subjectId: String(d.subjectId),
+                    detailPath: String(d.detailPath || doc.keys?.detailPath || ''),
+                    language: d.language || '',
+                    code: d.code || '',
+                    original: !!d.original,
+                })),
                 cached: true,
                 lastSuccessAt: doc.lastSuccessAt || null,
             };
@@ -351,9 +506,15 @@ async function buildTitle({ tmdb, title, year, type, se, ep, skipShort = false, 
     // A subtitled copy ("Arabic sub") has the original's audio: nothing to add.
     const versions = dubs.versions.filter((v) => !/\bsub\b/i.test(v.language));
     const mp4 = [];   // { name, code, resolution, url } — every version's, the player picks
+    let capTarget = null;
     const read = await mapLimit(versions, 3, async (v) => {
         const f = await signedFolder(v.subjectId, se, ep, forceRefresh);
         if (!f) return null;
+        if (!capTarget && (f.streamId || v.detailPath)) {
+            capTarget = { subjectId: v.subjectId, detailPath: v.detailPath || '', streamId: f.streamId || '', original: !!v.original };
+        } else if (v.original && (f.streamId || v.detailPath)) {
+            capTarget = { subjectId: v.subjectId, detailPath: v.detailPath || '', streamId: f.streamId || '', original: true };
+        }
         for (const x of f.mp4 || []) {
             if (skipShort && (x.isNotice || (x.duration && x.duration < 30) || (x.size && x.size < 10 * 1024 * 1024))) continue;
             mp4.push({ subjectId: v.subjectId, name: nameFrom(v, '', origName), code: v.code || '', resolution: x.resolution, url: x.url, original: v.original });
@@ -367,6 +528,9 @@ async function buildTitle({ tmdb, title, year, type, se, ep, skipShort = false, 
         return { v, f, mpd, name, code: CODE_OF[name] || mpd.audio[0].lang || v.code || 'und' };
     });
     const ok = read.filter(Boolean);
+    const captions = capTarget
+        ? await fetchMovieboxCaptions({ subjectId: capTarget.subjectId, detailPath: capTarget.detailPath, streamId: capTarget.streamId, se, ep })
+        : (versions[0]?.subjectId ? await fetchMovieboxCaptions({ subjectId: versions[0].subjectId, detailPath: versions[0].detailPath || '', se, ep }) : []);
     // Same cut, same stream. The original leads its group; else the best video.
     const groups = [];
     for (const m of ok.sort((a, b) => Number(b.v.original) - Number(a.v.original) || b.mpd.video[0].height - a.mpd.video[0].height)) {
@@ -376,10 +540,25 @@ async function buildTitle({ tmdb, title, year, type, se, ep, skipShort = false, 
     const out = groups.map((g) => {
         const key = md5(g.map((m) => `${m.v.subjectId}|${se}|${ep}`).join(',')).slice(0, 16);
         const expMs = Math.min(...g.map((m) => m.f.expMs));
-        streams.set(key, { at: Date.now(), expMs, members: g.map((m) => ({ name: m.name, code: m.code, base: m.f.base, q: m.f.q, mpd: m.mpd })) });
-        return { url: `/api/mbhls/${key}/master.m3u8`, languages: g.map((m) => ({ name: m.name, code: m.code })), height: g[0].mpd.video[0].height, codecs: g[0].mpd.video[0].codecs };
+        const subUrls = captions.map((c, idx) => ({ id: c.id, lang: c.lang, name: c.name, isDefault: c.lang === 'en', url: `/api/mbhls/${key}/sub/${idx}.vtt` }));
+        streams.set(key, {
+            at: Date.now(),
+            expMs,
+            duration: Math.round(g[0]?.mpd?.total || 0),
+            members: g.map((m) => ({ name: m.name, code: m.code, base: m.f.base, q: m.f.q, mpd: m.mpd })),
+            subtitles: captions,
+        });
+        return {
+            url: `/api/mbhls/${key}/master.m3u8`,
+            languages: g.map((m) => ({ name: m.name, code: m.code })),
+            height: g[0].mpd.video[0].height,
+            codecs: g[0].mpd.video[0].codecs,
+            ...(subUrls.length ? { subtitles: subUrls } : {}),
+        };
     });
     if (streams.size > 2000) streams.delete(streams.keys().next().value);
+    const fallbackSubs = captions.map((c) => ({ id: c.id, lang: c.lang, name: c.name, isDefault: c.lang === 'en', url: `/api/mbhls/sub?url=${encodeURIComponent(c.url)}` }));
+    const titleSubtitles = out[0]?.subtitles?.length ? out[0].subtitles : fallbackSubs;
     // An original's MP4 takes the language its DASH audio is tagged with ("Original" → "Telugu").
     for (const x of mp4) { const r = ok.find((m) => m.v.subjectId === x.subjectId); if (r) { x.name = r.name; x.code = r.code; } }
     // One MP4 per language and resolution, the original first.
@@ -394,6 +573,7 @@ async function buildTitle({ tmdb, title, year, type, se, ep, skipShort = false, 
         title: dubs.title,
         streams: out,
         mp4: mp4s,
+        ...(titleSubtitles.length ? { subtitles: titleSubtitles } : {}),
         cached: !!dubs.cached,
         pinned: !!dubs.pinned,
         lastSuccessAt: dubs.lastSuccessAt || null,
@@ -446,18 +626,41 @@ const live = (key, res) => {
 };
 const iso2 = { hin: 'hi', tam: 'ta', tel: 'te', kan: 'kn', mal: 'ml', eng: 'en', ben: 'bn', mar: 'mr', pan: 'pa', guj: 'gu', urd: 'ur' };
 
+const MB_SUB_HOST_RE = /(?:^|\.)(?:hakunaymatata\.com|aoneroom\.com|movibox\.net|moviebox\.ph)$/i;
+
+router.get('/sub', async (req, res) => {
+    const rawUrl = String(req.query.url || '').trim();
+    if (!isAllowedSubtitleUrl(rawUrl, MB_SUB_HOST_RE)) {
+        return res.status(400).send('Invalid subtitle URL');
+    }
+    try {
+        const vtt = await fetchAsVtt(rawUrl);
+        sendVttResponse(res, vtt);
+    } catch (e) {
+        res.status(502).send(`Subtitle fetch failed: ${e.message}`);
+    }
+});
+
 router.get('/:key/master.m3u8', (req, res) => {
     const s = live(req.params.key, res); if (!s) return;
     const lead = s.members[0].mpd;
     const audBw = Math.max(...s.members.map((m) => m.mpd.audio[0].bandwidth || 128000));
+    const subs = Array.isArray(s.subtitles) ? s.subtitles : [];
     const lines = ['#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-INDEPENDENT-SEGMENTS'];
     s.members.forEach((m, i) => {
         const a = m.mpd.audio[0];
         lines.push(`#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="${m.name.replace(/"/g, '')}",LANGUAGE="${iso2[m.code] || m.code}",`
             + `DEFAULT=${i === 0 ? 'YES' : 'NO'},AUTOSELECT=YES,CHANNELS="${a.channels || 2}",URI="a/${i}.m3u8"`);
     });
+    subs.forEach((sub, i) => {
+        const cleanName = String(sub.name || sub.lang || `Subtitle ${i + 1}`).replace(/"/g, '');
+        const subLang = iso2[sub.lang] || sub.lang || 'en';
+        const isDef = sub.lang === 'en' ? 'YES' : 'NO';
+        lines.push(`#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="${cleanName}",LANGUAGE="${subLang}",DEFAULT=${isDef},AUTOSELECT=YES,FORCED=NO,URI="sub/${i}.m3u8"`);
+    });
+    const subAttr = subs.length ? ',SUBTITLES="subs"' : '';
     for (const v of lead.video) {
-        lines.push(`#EXT-X-STREAM-INF:BANDWIDTH=${v.bandwidth + audBw},RESOLUTION=${v.width}x${v.height},CODECS="${v.codecs},${s.members[0].mpd.audio[0].codecs || 'mp4a.40.2'}",AUDIO="aud"`);
+        lines.push(`#EXT-X-STREAM-INF:BANDWIDTH=${v.bandwidth + audBw},RESOLUTION=${v.width}x${v.height},CODECS="${v.codecs},${s.members[0].mpd.audio[0].codecs || 'mp4a.40.2'}",AUDIO="aud"${subAttr}`);
         lines.push(`v/${encodeURIComponent(v.id)}.m3u8`);
     }
     playlistHeaders(res);
@@ -489,6 +692,39 @@ router.get('/:key/a/:n.m3u8', (req, res) => {
     if (!m) return res.status(404).send('No such language');
     playlistHeaders(res);
     res.send(mediaPlaylist(m, m.mpd.audio[0]));
+});
+
+router.get('/:key/sub/:idx.m3u8', (req, res) => {
+    const s = live(req.params.key, res); if (!s) return;
+    const idx = Number(req.params.idx);
+    const sub = Number.isInteger(idx) ? s.subtitles?.[idx] : null;
+    if (!sub) return res.status(404).send('No such subtitle');
+    const dur = Math.max(60, Number(s.duration) || 7200);
+    playlistHeaders(res);
+    res.send([
+        '#EXTM3U',
+        '#EXT-X-VERSION:7',
+        `#EXT-X-TARGETDURATION:${Math.ceil(dur)}`,
+        '#EXT-X-MEDIA-SEQUENCE:0',
+        '#EXT-X-PLAYLIST-TYPE:VOD',
+        `#EXTINF:${dur.toFixed(3)},`,
+        `${idx}.vtt`,
+        '#EXT-X-ENDLIST',
+        '',
+    ].join('\n'));
+});
+
+router.get('/:key/sub/:idx.vtt', async (req, res) => {
+    const s = live(req.params.key, res); if (!s) return;
+    const idx = Number(req.params.idx);
+    const sub = Number.isInteger(idx) ? s.subtitles?.[idx] : null;
+    if (!sub?.url) return res.status(404).send('No such subtitle');
+    try {
+        const vtt = await fetchAsVtt(sub.url);
+        sendVttResponse(res, vtt);
+    } catch (e) {
+        res.status(502).send(`Subtitle fetch failed: ${e.message}`);
+    }
 });
 
 export default router;

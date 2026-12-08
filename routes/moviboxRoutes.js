@@ -159,8 +159,23 @@ async function streamsFor(dub, se, ep, skipShort = false) {
   const d = await mb(`/subject/play?subjectId=${dub.subjectId}&se=${se || 0}&ep=${ep || 0}&detailPath=${dub.detailPath}&streamSignType=1`, { referer: watchPage });
   const dash = (d.dash || [])[0];
   const signed = (x) => ({ Referer: REFERER(), ...(x?.signHeaderKey && x?.signCookie ? { [x.signHeaderKey]: x.signCookie } : {}) });
+  let subtitles = [];
+  try {
+    const rawCaps = Array.isArray(d.captions) && d.captions.length
+      ? d.captions
+      : ((await mb(`/subject/caption?format=MP4&id=${d.streams?.[0]?.id || d.dash?.[0]?.id || ''}&subjectId=${dub.subjectId}&detail_path=${dub.detailPath}`, { referer: watchPage }).catch(() => null))?.captions || []);
+    subtitles = rawCaps
+      .filter((c) => c?.url && /^https?:\/\//i.test(String(c.url)))
+      .map((c) => ({
+        id: String(c.id || ''),
+        lang: String(c.lan || c.lang || '').toLowerCase() === 'in_id' ? 'id' : String(c.lan || c.lang || '').toLowerCase(),
+        name: String(c.lanName || c.lan || 'Subtitle').trim(),
+        url: `/api/mbhls/sub?url=${encodeURIComponent(String(c.url).trim())}`,
+      }));
+  } catch { /* ignore caption failure */ }
   return {
     available: !!d.hasResource,
+    subtitles,
     mpd: dash && (!skipShort || !isNotice(dash.url)) ? { url: dash.url, resolutions: dash.resolutions, codec: dash.codecName, size: Number(dash.size) || null, headers: signed(dash) } : null,
     mp4: (d.streams || []).filter((s) => !skipShort || (
       !isNotice(s.url)
@@ -385,10 +400,12 @@ router.get('/', async (req, res) => {
       reportMappingSuccess({ tmdbId: tmdb, title: rawTitle || resolved.title, year: resolved.year, type: resolved.type, provider: 'moviebox' }).catch(() => {});
     }
 
+    const topSubs = languages.find((l) => Array.isArray(l.subtitles) && l.subtitles.length)?.subtitles || [];
     const value = {
       title: resolved.title || rawTitle, year: resolved.year, type: resolved.type,
       se: se || undefined, ep: ep || undefined, cached: !!resolved.cached,
       matched: { title: resolved.title, detailPath: resolved.detailPath, subjectId: resolved.subjectId },
+      ...(topSubs.length ? { subtitles: topSubs } : {}),
       languages,
     };
     cache.set(key, { at: Date.now(), value });
