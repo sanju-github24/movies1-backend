@@ -5,6 +5,10 @@ import { createTtlCache, runPythonJson } from "../utils/pyBridge.js";
 const router = express.Router();
 const remember = createTtlCache(400);
 const runPh = (args, timeoutMs = 45000) => runPythonJson("scrapers/ph.py", args, timeoutMs);
+const CF_WORKER = "https://jtv-proxy.sanjusanjay0444.workers.dev/";
+const PH_REF = "https://www.pornhub.org/";
+const toCfWorkerUrl = (u) =>
+  `${CF_WORKER}?url=${encodeURIComponent(u)}&ref=${encodeURIComponent(PH_REF)}`;
 
 const SHORTIES_CURSOR_TTL = 20 * 60 * 1000;
 const shortiesCursors = new Map();
@@ -217,7 +221,8 @@ router.get("/shorties/video/:vkey", async (req, res) => {
     const vkey = String(req.params.vkey || "").trim().slice(0, 80);
     if (!vkey) return res.status(400).json({ ok: false, error: "Shortie vkey required" });
     const orientation = req.query.orientation === "gay" ? "gay" : "straight";
-    const data = await remember(`shorties-video:${orientation}:${vkey}`, 5 * 60 * 1000, () =>
+    const ttl = req.query.refresh === "1" ? 0 : 5 * 60 * 1000;
+    const data = await remember(`shorties-video:${orientation}:${vkey}`, ttl, () =>
       runPh(["shorties-video", "--vkey", vkey, "--orientation", orientation], 40000)
     );
     res.json(data);
@@ -263,13 +268,48 @@ async function handleShortiesFeed(req, res) {
 router.get("/shorties/tag/:slug", handleShortiesFeed);
 router.get("/shorties", handleShortiesFeed);
 
+// GET /api/ph/master/:mode/:id.m3u8 (adaptive multi-bitrate HLS master combining 1080p/720p/480p/240p)
+router.get("/master/:mode/:id", async (req, res) => {
+  try {
+    const mode = req.params.mode === "direct" ? "direct" : "cf";
+    const rawId = String(req.params.id || "").trim().replace(/\.m3u8$/i, "").slice(0, 120);
+    if (!rawId) return res.status(400).send("Video ID required");
+
+    const ttl = req.query.refresh === "1" ? 0 : 5 * 60 * 1000;
+    const data = await remember(`video:${rawId}`, ttl, () =>
+      runPh(["video", "--id", rawId], 40000)
+    );
+    const variants = Array.isArray(data?.adaptive_variants) ? data.adaptive_variants.filter((v) => v?.url) : [];
+    if (!variants.length) {
+      return res.status(404).send("No adaptive variants available");
+    }
+
+    const lines = ["#EXTM3U", "#EXT-X-VERSION:3"];
+    for (const v of variants) {
+      const attrs = [`BANDWIDTH=${Math.max(100000, Number(v.bandwidth) || 1200000)}`];
+      if (v.resolution) attrs.push(`RESOLUTION=${v.resolution}`);
+      if (v.codecs) attrs.push(`CODECS="${v.codecs}"`);
+      lines.push(`#EXT-X-STREAM-INF:${attrs.join(",")}`);
+      lines.push(mode === "cf" ? toCfWorkerUrl(v.url) : v.url);
+    }
+
+    res.set("Access-Control-Allow-Origin", "*");
+    res.set("Content-Type", "application/vnd.apple.mpegurl");
+    res.set("Cache-Control", "no-store");
+    res.send(lines.join("\n") + "\n");
+  } catch (err) {
+    res.status(502).send(err.message || "Master generation failed");
+  }
+});
+
 // GET /api/ph/video/:id
 router.get("/video/:id", async (req, res) => {
   try {
     const id = String(req.params.id || "").trim().slice(0, 120);
     if (!id) return res.status(400).json({ ok: false, error: "Video ID required" });
 
-    const data = await remember(`video:${id}`, 5 * 60 * 1000, () =>
+    const ttl = req.query.refresh === "1" ? 0 : 5 * 60 * 1000;
+    const data = await remember(`video:${id}`, ttl, () =>
       runPh(["video", "--id", id], 40000)
     );
     res.json(data);

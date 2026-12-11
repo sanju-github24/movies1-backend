@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import html as html_lib
 import json
 import random
@@ -558,6 +559,66 @@ def cmd_pornstar(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _parse_ph_variants(master_url: str, fallback_q_num: int = 0) -> list[dict[str, Any]]:
+    """Fetch a Pornhub HLS master playlist and resolve its media playlist variant URL(s)."""
+    session = requests.Session(impersonate="chrome")
+    targets = [
+        master_url,
+        f"{CF_WORKER}?url={quote(master_url, safe='')}&ref={quote(f'{PH_PRIMARY}/', safe='')}",
+    ]
+    text = ""
+    base_url = master_url
+    for target in targets:
+        try:
+            resp = session.get(target, headers=PH_HEADERS, timeout=6, allow_redirects=True)
+            if resp.status_code == 200 and resp.text and "#EXTM3U" in resp.text:
+                text = resp.text
+                # If fetched via CF worker, unwrap base URL so variant URLs stay direct CDN links
+                if target.startswith(CF_WORKER):
+                    base_url = master_url
+                else:
+                    base_url = str(resp.url or master_url)
+                break
+        except Exception:
+            continue
+    if not text:
+        return []
+
+    variants: list[dict[str, Any]] = []
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    for idx, line in enumerate(lines):
+        if not line.startswith("#EXT-X-STREAM-INF:"):
+            continue
+        if idx + 1 >= len(lines):
+            break
+        uri = lines[idx + 1]
+        if not uri or uri.startswith("#"):
+            continue
+        # If worker-rewritten, unwrap original CDN URL if present
+        if uri.startswith(CF_WORKER) and "url=" in uri:
+            from urllib.parse import parse_qs, urlsplit
+            qs = parse_qs(urlsplit(uri).query)
+            if qs.get("url"):
+                uri = qs["url"][0]
+        abs_uri = uri if re.match(r"^https?://", uri, re.I) else urljoin(base_url, uri)
+
+        attrs = line[len("#EXT-X-STREAM-INF:"):]
+        bw_m = re.search(r"BANDWIDTH=(\d+)", attrs)
+        res_m = re.search(r"RESOLUTION=(\d+x(\d+))", attrs)
+        codecs_m = re.search(r'CODECS="([^"]+)"', attrs)
+        height = int(res_m.group(2)) if res_m else fallback_q_num
+        bw = int(bw_m.group(1)) if bw_m else (max(height, 240) * 3500)
+        variants.append({
+            "quality": f"{height}p" if height else "Auto",
+            "quality_num": height,
+            "bandwidth": bw,
+            "resolution": res_m.group(1) if res_m else "",
+            "codecs": codecs_m.group(1) if codecs_m else "",
+            "url": abs_uri,
+        })
+    return variants
+
+
 def cmd_video(args: argparse.Namespace) -> dict[str, Any]:
     raw_id = (args.id or "").strip()
     if "viewkey=" in raw_id:
@@ -619,27 +680,72 @@ def cmd_video(args: argparse.Namespace) -> dict[str, Any]:
     media_defs = flashvars.get("mediaDefinitions") or []
     hls_streams: list[dict[str, Any]] = []
     mp4_streams: list[dict[str, Any]] = []
+    seen_hls_urls: set[str] = set()
     for d in media_defs:
         if not isinstance(d, dict) or not d.get("videoUrl"):
             continue
+        vurl = str(d["videoUrl"]).strip()
         fmt = str(d.get("format") or "").lower()
-        q = str(d.get("quality") or d.get("height") or "").strip()
-        q_num = int(re.sub(r"\D", "", q) or 0) if isinstance(q, str) else 0
-        entry = {
-            "quality": f"{q}p" if q and not q.endswith("p") and q.isdigit() else (q or "Auto"),
-            "quality_num": q_num,
-            "format": fmt,
-            "url": str(d["videoUrl"]),
-        }
-        if fmt == "hls":
-            hls_streams.append(entry)
-        elif fmt == "mp4":
-            mp4_streams.append(entry)
+        raw_q = d.get("quality") if d.get("quality") is not None else d.get("height")
+        if isinstance(raw_q, list):
+            nums = [int(re.sub(r"\D", "", str(x)) or 0) for x in raw_q]
+            q_num = max(nums) if nums else 0
+            q_label = "Auto"
+            is_adaptive = True
+        else:
+            q_str = str(raw_q or "").strip()
+            q_num = int(re.sub(r"\D", "", q_str) or 0)
+            q_label = f"{q_num}p" if q_num and q_str.isdigit() else (q_str or "Auto")
+            is_adaptive = q_label.lower() == "auto"
 
-    hls_streams.sort(key=lambda x: x["quality_num"], reverse=True)
+        if fmt == "hls":
+            if vurl in seen_hls_urls:
+                continue
+            seen_hls_urls.add(vurl)
+            hls_streams.append({
+                "quality": q_label,
+                "quality_num": q_num,
+                "format": "hls",
+                "adaptive": is_adaptive,
+                "url": vurl,
+            })
+        elif fmt == "mp4" and ".mp4" in vurl.lower():
+            mp4_streams.append({
+                "quality": q_label,
+                "quality_num": q_num,
+                "format": "mp4",
+                "url": vurl,
+            })
+
+    # Adaptive Auto entry first if provided, otherwise descending quality
+    hls_streams.sort(key=lambda x: (bool(x.get("adaptive")), x["quality_num"]), reverse=True)
     mp4_streams.sort(key=lambda x: x["quality_num"], reverse=True)
 
-    # Fetch videoUrl JSON if media_urls contains a Pornhub JSON endpoint (format=mp4 sometimes returns a JSON URL)
+    # Resolve inner variant media playlists so the backend can serve ONE adaptive
+    # master playlist (.m3u8) combining 1080p/720p/480p/240p for smooth ABR playback.
+    adaptive_variants: list[dict[str, Any]] = []
+    discrete_hls = [s for s in hls_streams if not s.get("adaptive")][:6]
+    probe_targets = [s for s in hls_streams if s.get("adaptive")][:1] or discrete_hls
+    if probe_targets:
+        with ThreadPoolExecutor(max_workers=min(4, len(probe_targets))) as pool:
+            futs = [pool.submit(_parse_ph_variants, s["url"], s["quality_num"]) for s in probe_targets]
+            seen_var_q: set[int] = set()
+            for s, fut in zip(probe_targets, futs):
+                try:
+                    found_vars = fut.result(timeout=7)
+                except Exception:
+                    found_vars = []
+                if len(found_vars) > 1:
+                    s["adaptive"] = True
+                for v in found_vars:
+                    qn = int(v.get("quality_num") or 0)
+                    if qn and qn in seen_var_q:
+                        continue
+                    if qn:
+                        seen_var_q.add(qn)
+                    adaptive_variants.append(v)
+    adaptive_variants.sort(key=lambda x: (x.get("quality_num") or 0, x.get("bandwidth") or 0), reverse=True)
+
     media_urls = hls_streams + mp4_streams
 
     views_el = soup.select_one(".views .count")
@@ -703,6 +809,7 @@ def cmd_video(args: argparse.Namespace) -> dict[str, Any]:
         "tags": tags,
         "m3u8_url": best_hls,
         "media_urls": media_urls,
+        "adaptive_variants": adaptive_variants,
         "related": related,
     }
 
