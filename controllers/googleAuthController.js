@@ -1,4 +1,5 @@
 import jwt from 'jsonwebtoken';
+import { createClient } from '@supabase/supabase-js';
 import userModel from '../models/usermodel.js';
 import {
   GOOGLE_AUTH_URL,
@@ -8,6 +9,8 @@ import {
   OAUTH_TTL_MS,
   buildGoogleCookieSettings,
   createIpRateLimiter,
+  escapeRegex,
+  findExistingSupabaseUserByEmail,
   pkceChallenge,
   randomBase64Url,
   resolveGoogleUserAccount,
@@ -18,6 +21,17 @@ import {
   verifyGoogleIdTokenClaims,
   verifyOAuthStateCookie,
 } from '../utils/googleOAuth.js';
+
+let _supaAdmin;
+function getSupabaseAdmin() {
+  if (_supaAdmin !== undefined) return _supaAdmin;
+  const url = process.env.SUPABASE_URL;
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  _supaAdmin = url && key
+    ? createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } })
+    : null;
+  return _supaAdmin;
+}
 
 const routeRateLimiter = createIpRateLimiter({ windowMs: 10 * 60 * 1000, max: 20 });
 
@@ -65,7 +79,13 @@ function safeUserDto(user) {
 const mongoUserStore = {
   findByGoogleId: (googleId) => userModel.findOne({ googleId }),
   findById: (id) => userModel.findById(id),
-  findByEmail: (email) => userModel.findOne({ email }),
+  findByEmail: async (email) => {
+    const lower = String(email || '').trim().toLowerCase();
+    if (!lower) return null;
+    const exact = await userModel.findOne({ email: lower });
+    if (exact) return exact;
+    return userModel.findOne({ email: new RegExp(`^${escapeRegex(lower)}$`, 'i') });
+  },
   save: (doc) => doc.save(),
   create: (fields) => userModel.create(fields),
 };
@@ -260,6 +280,30 @@ export const googleAuthCallback = async (req, res) => {
       userStore: mongoUserStore,
     });
 
+    // 3b. If an account with this verified email already exists in Supabase Auth,
+    // mint a magic-link OTP hash so the frontend signs into that exact same Supabase account.
+    let supabaseTokenHash = '';
+    if (claims.email && claims.email_verified === true && !statePayload.linkUserId) {
+      try {
+        const supaAdmin = getSupabaseAdmin();
+        if (supaAdmin) {
+          const existingSupa = await findExistingSupabaseUserByEmail({
+            email: claims.email,
+            emailVerified: claims.email_verified,
+          });
+          if (existingSupa?.email) {
+            const { data: linkData } = await supaAdmin.auth.admin.generateLink({
+              type: 'magiclink',
+              email: existingSupa.email,
+            });
+            supabaseTokenHash = linkData?.properties?.hashed_token || '';
+          }
+        }
+      } catch (supaErr) {
+        console.warn('Supabase existing-account lookup skipped:', supaErr?.message || 'error');
+      }
+    }
+
     // 4. Issue session matching existing auth (HS256 JWT + httpOnly cookie + one-time code)
     const jwtSecret = getCookieSecret();
     const token = jwt.sign({ userId: user._id, name: user.name }, jwtSecret, {
@@ -272,6 +316,7 @@ export const googleAuthCallback = async (req, res) => {
     exchangeCodes.set(exchangeCode, {
       token,
       user: safeUserDto(user),
+      supabaseTokenHash,
       exp: Date.now() + EXCHANGE_TTL_MS,
     });
 
@@ -320,6 +365,7 @@ export const exchangeGoogleCode = (req, res) => {
     success: true,
     token: entry.token,
     user: entry.user,
+    ...(entry.supabaseTokenHash ? { supabaseTokenHash: entry.supabaseTokenHash } : {}),
   });
 };
 

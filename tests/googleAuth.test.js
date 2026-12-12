@@ -4,6 +4,7 @@ import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
 import {
   buildGoogleCookieSettings,
   createIpRateLimiter,
+  findExistingSupabaseUserByEmail,
   resolveGoogleUserAccount,
   sanitizeReturnTo,
   signOAuthStateCookie,
@@ -168,7 +169,8 @@ function makeMemStore(initial = []) {
       return docs.find((d) => String(d._id) === String(id)) || null;
     },
     async findByEmail(email) {
-      return docs.find((d) => d.email === email) || null;
+      const lower = String(email || '').trim().toLowerCase();
+      return docs.find((d) => String(d.email || '').trim().toLowerCase() === lower) || null;
     },
     async save(doc) {
       return doc;
@@ -249,4 +251,59 @@ test('createIpRateLimiter enforces 20 per 10 minutes per IP', () => {
   assert.equal(lim.check('5.6.7.8').allowed, true);
   t += 600_001;
   assert.equal(lim.check('1.2.3.4').allowed, true);
+});
+
+test('resolveGoogleUserAccount reuses mixed-case MongoDB email without creating a duplicate', async () => {
+  const store = makeMemStore([
+    { _id: 'u-mixed', name: 'Mixed Case', email: 'User.Mixed@Example.com', avatarUrl: '', isAccountVerified: false },
+  ]);
+  const res = await resolveGoogleUserAccount({
+    claims: { sub: 'sub-mixed', email: 'user.mixed@example.com', email_verified: true, picture: 'https://img/p.png' },
+    userStore: store,
+  });
+  assert.equal(res.action, 'linked_verified_email');
+  assert.equal(res.user._id, 'u-mixed');
+  assert.equal(store.docs.length, 1);
+  assert.equal(res.user.googleId, 'sub-mixed');
+});
+
+test('findExistingSupabaseUserByEmail requires verified email and exact case-insensitive match', async () => {
+  const mockFetch = async () => ({
+    ok: true,
+    json: async () => ({
+      users: [
+        { id: 's-other', email: 'other.an@example.com' },
+        { id: 's-exact', email: 'An@Example.com' },
+      ],
+    }),
+  });
+
+  // Never matches when email_verified is false
+  const unverified = await findExistingSupabaseUserByEmail({
+    email: 'an@example.com',
+    emailVerified: false,
+    supabaseUrl: 'https://supa.example.co',
+    serviceRoleKey: 'fake-service-key',
+    fetchFn: mockFetch,
+  });
+  assert.equal(unverified, null);
+
+  // Substring match alone is rejected; exact match succeeds
+  const noExact = await findExistingSupabaseUserByEmail({
+    email: 'other@example.com',
+    emailVerified: true,
+    supabaseUrl: 'https://supa.example.co',
+    serviceRoleKey: 'fake-service-key',
+    fetchFn: mockFetch,
+  });
+  assert.equal(noExact, null);
+
+  const hit = await findExistingSupabaseUserByEmail({
+    email: 'an@example.com',
+    emailVerified: true,
+    supabaseUrl: 'https://supa.example.co',
+    serviceRoleKey: 'fake-service-key',
+    fetchFn: mockFetch,
+  });
+  assert.equal(hit?.id, 's-exact');
 });

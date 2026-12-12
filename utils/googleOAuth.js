@@ -279,6 +279,46 @@ export async function resolveGoogleUserAccount({ claims, linkUserId = '', userSt
   return { user: created, action: 'created' };
 }
 
+export function escapeRegex(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Looks up an existing Supabase Auth user by exact case-insensitive email
+ * WITHOUT creating a new account. Requires emailVerified === true.
+ */
+export async function findExistingSupabaseUserByEmail({
+  email,
+  emailVerified,
+  supabaseUrl = process.env.SUPABASE_URL,
+  serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY,
+  fetchFn = fetch,
+}) {
+  const lower = String(email || '').trim().toLowerCase();
+  if (!lower || emailVerified !== true || !supabaseUrl || !serviceRoleKey) {
+    return null;
+  }
+
+  const base = String(supabaseUrl).replace(/\/+$/, '');
+  const res = await fetchFn(
+    `${base}/auth/v1/admin/users?filter=${encodeURIComponent(lower)}&page=1&per_page=50`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${serviceRoleKey}`,
+        apikey: serviceRoleKey,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(GOOGLE_HTTP_TIMEOUT_MS),
+    }
+  );
+  if (!res.ok) return null;
+  const data = await res.json().catch(() => null);
+  const users = Array.isArray(data?.users) ? data.users : [];
+  // GoTrue `filter` is substring-based, so enforce exact case-insensitive email match
+  return users.find((u) => String(u?.email || '').trim().toLowerCase() === lower) || null;
+}
+
 /**
  * Simple sliding-window per-IP rate limiter (default: 20 requests / 10 minutes).
  */
