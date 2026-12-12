@@ -61,6 +61,7 @@ import analyticsRouter from './routes/analyticsRoutes.js';
 import qrLoginRouter from './routes/qrLoginRoutes.js';
 import hotstarProxy from './routes/hotstarProxy.js';
 import hsDirect from './routes/hsDirect.js';
+import continueWatchingRouter from './routes/continueWatchingRoutes.js';
 
 import { generateSignedUrl } from "./utils/signUrl.js";
 import crypto from "crypto";
@@ -947,6 +948,7 @@ app.use('/api/iptv', iptvRouter);                // open IPTV channels from the 
 app.use('/api/tblasters', tblastersRouter);     // 1TamilBlasters: direct .mkv downloads + playable source
 app.use('/api/xh', xhRouter);                   // xHamster: search, categories, profiles, shorts, video streams
 app.use('/api/ph', phRouter);                   // Pornhub (p-api): trending, random, categories, studios, pornstars, video streams      // our own visitor tracking, read on Admin → Analytics
+app.use('/api/continue-watching', continueWatchingRouter); // cross-device Continue Watching + audio language memory
 
 async function fetchBCCI(url) {
   const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
