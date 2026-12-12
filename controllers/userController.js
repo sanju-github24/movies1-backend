@@ -20,8 +20,12 @@ export const getUserData = async (req, res) => {
     res.json({
       success: true,
       userData: {
+        _id: user._id,
         name: user.name,
         email: user.email,
+        avatarUrl: user.avatarUrl || "",
+        hasGoogle: Boolean(user.googleId),
+        hasPassword: Boolean(user.password && user.password.length > 0),
         isAccountVerified: user.isAccountVerified,
         role: user.role || "user",
         createdAt: user.createdAt,

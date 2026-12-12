@@ -62,6 +62,7 @@ import qrLoginRouter from './routes/qrLoginRoutes.js';
 import hotstarProxy from './routes/hotstarProxy.js';
 import hsDirect from './routes/hsDirect.js';
 import continueWatchingRouter from './routes/continueWatchingRoutes.js';
+import { validateGoogleEnv } from './utils/googleOAuth.js';
 
 import { generateSignedUrl } from "./utils/signUrl.js";
 import crypto from "crypto";
@@ -127,6 +128,7 @@ app.use((req, res, next) => {
 const port = process.env.PORT || 4000;
 
 await connectDBs();
+validateGoogleEnv();
 /* Two copies of this server can run side by side (the site spreads visitors
    across them). Set INSTANCE_ROLE=secondary on every copy but one: the jobs
    that must happen once — the live-match alerts (push and the Telegram
@@ -159,8 +161,10 @@ const allowedOrigins = [
   'https://movies1-frontend.vercel.app',
   'https://1anchormovies.vercel.app',
   'https://www.1anchormovies.buzz',
+  'https://1anchormovies.buzz',
   'https://www.1anchormovies.live',
   'https://stream.1anchormovies.live',
+  ...(process.env.FRONTEND_URL ? [String(process.env.FRONTEND_URL).trim().replace(/\/+$/, '')] : []),
   /* The player asks us whether a title is ours before it asks anyone else.
      Without its origin here that request is refused and the answer is always
      "not ours" — silently, because a blocked fetch looks exactly like a

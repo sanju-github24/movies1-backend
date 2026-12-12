@@ -79,8 +79,8 @@ export const login = async (req, res) => {
       if (!user)
         return res.status(401).json({ success: false, message: "Invalid credentials" }); 
 
-      // Step 2: Compare password
-      const isMatch = await bcrypt.compare(password, user.password);
+      // Step 2: Compare password (Google-only accounts have no password until set)
+      const isMatch = user.password ? await bcrypt.compare(password, user.password) : false;
       
       if (!isMatch)
         return res.status(401).json({ success: false, message: "Invalid credentials" }); 
@@ -99,7 +99,7 @@ export const login = async (req, res) => {
       // If code reaches here: (1) User is Verified, OR (2) User is Admin (Bypass granted)
 
       // Step 4: Generate token
-      const token = jwt.sign({ userId: user._id }, process.env.JWT_SECRET, { expiresIn: "7d" });
+      const token = jwt.sign({ userId: user._id, name: user.name }, process.env.JWT_SECRET, { expiresIn: "7d" });
 
       // Step 5: Set cookie
       res.cookie("token", token, cookieOptions);
