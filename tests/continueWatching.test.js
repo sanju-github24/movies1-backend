@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import {
   AUDIO_LABEL_MAX,
   AUDIO_LANG_MAX,
+  LOGO_MAX,
   buildContinueSaveUpdate,
   formatContinueDoc,
   sanitizeLanguageFields,
+  sanitizeLogoField,
 } from '../utils/continueWatchingSanitize.js';
 
 test('sanitizeLanguageFields accepts, trims, and length-limits strings', () => {
@@ -81,5 +83,48 @@ test('formatContinueDoc handles legacy documents without language fields', () =>
   assert.equal(formatted.multiLang, false);
   assert.equal(formatted.audioLang, undefined);
   assert.equal(formatted.audioLabel, undefined);
+  assert.equal(formatted.logo, '');
   assert.equal(formatted.title, 'Dark');
+});
+
+test('sanitizeLogoField accepts https URLs up to 300 chars and omits empty or non-https URLs', () => {
+  const valid = sanitizeLogoField('  https://image.tmdb.org/t/p/w500/logo.png  ');
+  assert.equal(valid.logo, 'https://image.tmdb.org/t/p/w500/logo.png');
+
+  const clipped = sanitizeLogoField(`https://image.tmdb.org/t/p/w500/${'a'.repeat(320)}.png`);
+  assert.equal(clipped.logo.length, LOGO_MAX);
+
+  assert.equal(sanitizeLogoField('').omit, true);
+  assert.equal(sanitizeLogoField('http://insecure.example/logo.png').omit, true);
+  assert.equal(sanitizeLogoField('javascript:alert(1)').omit, true);
+  assert.match(sanitizeLogoField(123).error, /string/);
+});
+
+test('buildContinueSaveUpdate preserves existing logo when omitted/empty and stores https logo', () => {
+  const withoutLogo = buildContinueSaveUpdate({
+    slug: 'kantara',
+    time: 120,
+    duration: 3600,
+    logo: '',
+  });
+  assert.equal(withoutLogo.error, undefined);
+  assert.equal(Object.prototype.hasOwnProperty.call(withoutLogo.setFields, 'logo'), false);
+
+  const withLogo = buildContinueSaveUpdate({
+    slug: 'kantara',
+    time: 120,
+    duration: 3600,
+    logo: 'https://image.tmdb.org/t/p/w500/kantara.png',
+  });
+  assert.equal(withLogo.error, undefined);
+  assert.equal(withLogo.setFields.logo, 'https://image.tmdb.org/t/p/w500/kantara.png');
+
+  const withHttp = buildContinueSaveUpdate({
+    slug: 'kantara',
+    time: 120,
+    duration: 3600,
+    logo: 'http://example.com/logo.png',
+  });
+  assert.equal(withHttp.error, undefined);
+  assert.equal(Object.prototype.hasOwnProperty.call(withHttp.setFields, 'logo'), false);
 });

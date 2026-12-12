@@ -2,6 +2,7 @@
 
 export const AUDIO_LANG_MAX = 12;
 export const AUDIO_LABEL_MAX = 24;
+export const LOGO_MAX = 300;
 export const MAX_CONTINUE_ITEMS = 15;
 
 const clipStr = (v, max) => {
@@ -21,6 +22,27 @@ const optNum = (v) => {
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 };
+
+/**
+ * Validates and sanitizes an optional HTTPS logo URL (max 300 chars).
+ * Returns `{ omit: true }` when omitted/null/empty or non-https so existing stored logos are preserved,
+ * `{ error }` when explicitly provided as a non-string, or `{ logo }` when valid.
+ */
+export function sanitizeLogoField(raw) {
+  if (raw === undefined || raw === null) return { omit: true };
+  if (typeof raw !== 'string') return { error: 'logo must be a string' };
+  const trimmed = raw.trim();
+  if (!trimmed) return { omit: true };
+  if (!trimmed.startsWith('https://')) return { omit: true };
+  return { logo: trimmed.slice(0, LOGO_MAX) };
+}
+
+function sanitizeStoredLogo(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('https://')) return '';
+  return trimmed.slice(0, LOGO_MAX);
+}
 
 function sanitizeNext(rawNext) {
   if (!rawNext || typeof rawNext !== 'object' || Array.isArray(rawNext)) return null;
@@ -113,6 +135,11 @@ export function buildContinueSaveUpdate(body) {
     return { error: langRes.error };
   }
 
+  const logoRes = sanitizeLogoField(body.logo);
+  if (logoRes.error) {
+    return { error: logoRes.error };
+  }
+
   const type = (body.type || body.content_type) === 'tv' ? 'tv' : 'movie';
   const duration = Math.max(0, Math.floor(Number(body.duration) || 0));
   const nextUp = Boolean(body.nextUp);
@@ -134,7 +161,7 @@ export function buildContinueSaveUpdate(body) {
     poster: clipStr(body.poster, 1000),
     backdrop: clipStr(body.backdrop || body.cover_poster, 1000),
     still: clipStr(body.still, 1000),
-    logo: clipStr(body.logo, 1000),
+    ...(logoRes.logo ? { logo: logoRes.logo } : {}),
     tmdb_id:
       typeof body.tmdb_id === 'string' || typeof body.tmdb_id === 'number'
         ? body.tmdb_id
@@ -185,7 +212,7 @@ export function formatContinueDoc(doc) {
     poster: doc.poster || '',
     backdrop: doc.backdrop || '',
     still: doc.still || '',
-    logo: doc.logo || '',
+    logo: sanitizeStoredLogo(doc.logo),
     tmdb_id: doc.tmdb_id ?? null,
     imdb_id: doc.imdb_id ?? null,
     source: doc.source ?? null,
