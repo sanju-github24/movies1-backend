@@ -11,7 +11,7 @@ const continueWatchingSchema = new mongoose.Schema(
     poster: { type: String, default: '', maxlength: 1000 },
     backdrop: { type: String, default: '', maxlength: 1000 },
     still: { type: String, default: '', maxlength: 1000 },
-    logo: { type: String, default: '', maxlength: 1000 },
+    logo: { type: String, trim: true, maxlength: 300 },
     tmdb_id: { type: mongoose.Schema.Types.Mixed, default: null },
     imdb_id: { type: String, default: null, maxlength: 64 },
     source: { type: String, default: null, maxlength: 64 },
