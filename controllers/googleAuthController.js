@@ -196,6 +196,7 @@ export const googleAuthCallback = async (req, res) => {
   };
 
   if (req.query.error) {
+    console.warn('Google OAuth callback returned provider error:', String(req.query.error));
     clearStateCookie();
     return failRedirect('google_failed');
   }
@@ -209,6 +210,12 @@ export const googleAuthCallback = async (req, res) => {
   const statePayload = cookieSecret ? verifyOAuthStateCookie(rawCookie, cookieSecret) : null;
 
   if (!code || !queryState || !statePayload || !timingSafeEqualStr(queryState, statePayload.state)) {
+    console.warn('Google OAuth callback state check failed:', {
+      hasCode: Boolean(code),
+      hasQueryState: Boolean(queryState),
+      hasCookie: Boolean(rawCookie),
+      stateValid: Boolean(statePayload),
+    });
     return failRedirect('google_failed');
   }
 
@@ -229,6 +236,8 @@ export const googleAuthCallback = async (req, res) => {
     });
 
     if (!tokenRes.ok) {
+      const errBody = await tokenRes.json().catch(() => ({}));
+      console.error('Google token exchange failed:', tokenRes.status, errBody?.error || 'unknown', errBody?.error_description || '');
       return failRedirect('google_failed');
     }
     const tokenJson = await tokenRes.json();

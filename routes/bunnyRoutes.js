@@ -20,14 +20,12 @@ const BUNNY_TOKEN_KEY = "54292d0a-8225-4535-93bc-61067e6e15a7"; // token auth ke
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
-// ---------------- Enable CORS ----------------
-router.use(
-  cors({
-    origin: "*",
-    methods: ["GET", "POST", "DELETE"],
-    allowedHeaders: ["Content-Type", "AccessKey"],
-  })
-);
+// ---------------- Enable CORS (scoped strictly to Bunny routes; do not override /api/* auth CORS) ----------------
+const bunnyCors = cors({
+  origin: "*",
+  methods: ["GET", "POST", "DELETE"],
+  allowedHeaders: ["Content-Type", "AccessKey"],
+});
 
 // ---------------- Multer Storage ----------------
 const storage = multer.diskStorage({
@@ -68,7 +66,8 @@ function generateTokenUrl(videoGuid, expireSeconds = 300) {
 }
 
 // ---------------- Upload Route (File or URL) ----------------
-router.post("/upload-bunnystream", upload.single("movie"), async (req, res) => {
+router.options("/upload-bunnystream", bunnyCors);
+router.post("/upload-bunnystream", bunnyCors, upload.single("movie"), async (req, res) => {
   try {
     let safeFileName = "";
 
@@ -168,7 +167,8 @@ router.post("/upload-bunnystream", upload.single("movie"), async (req, res) => {
 });
 
 // ---------------- Get Tokenized Download Link ----------------
-router.get("/videos/:guid/download", async (req, res) => {
+router.options("/videos/:guid/download", bunnyCors);
+router.get("/videos/:guid/download", bunnyCors, async (req, res) => {
   const { guid } = req.params;
   try {
     // Generate token URL valid for 5 minutes
