@@ -62,6 +62,7 @@ import qrLoginRouter from './routes/qrLoginRoutes.js';
 import hotstarProxy from './routes/hotstarProxy.js';
 import hsDirect from './routes/hsDirect.js';
 import continueWatchingRouter from './routes/continueWatchingRoutes.js';
+import siteSettingsRouter from './routes/siteSettingsRoutes.js';
 import { validateGoogleEnv } from './utils/googleOAuth.js';
 
 import { generateSignedUrl } from "./utils/signUrl.js";
@@ -953,6 +954,7 @@ app.use('/api/tblasters', tblastersRouter);     // 1TamilBlasters: direct .mkv d
 app.use('/api/xh', xhRouter);                   // xHamster: search, categories, profiles, shorts, video streams
 app.use('/api/ph', phRouter);                   // Pornhub (p-api): trending, random, categories, studios, pornstars, video streams      // our own visitor tracking, read on Admin → Analytics
 app.use('/api/continue-watching', continueWatchingRouter); // cross-device Continue Watching + audio language memory
+app.use('/api/site-settings', siteSettingsRouter); // admin-controlled site visibility toggles (e.g. Stories rail)
 
 async function fetchBCCI(url) {
   const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
