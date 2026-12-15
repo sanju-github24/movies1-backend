@@ -35,6 +35,7 @@ import saavnRouter, { searchSongs } from './routes/saavnRoutes.js';
 import radioRouter from './routes/radioRoutes.js';
 import xhRouter from './routes/xhRoutes.js';
 import phRouter from './routes/phRoutes.js';
+import dropmmsRouter from './routes/dropmmsRoutes.js';
 import trendingRouter from './routes/trendingRoutes.js';
 import { events as cricfyEvents } from './controllers/cricfyController.js';
 import { resolve as netmirrorResolve } from './controllers/netmirrorController.js';
@@ -953,6 +954,7 @@ app.use('/api/iptv', iptvRouter);                // open IPTV channels from the 
 app.use('/api/tblasters', tblastersRouter);     // 1TamilBlasters: direct .mkv downloads + playable source
 app.use('/api/xh', xhRouter);                   // xHamster: search, categories, profiles, shorts, video streams
 app.use('/api/ph', phRouter);                   // Pornhub (p-api): trending, random, categories, studios, pornstars, video streams      // our own visitor tracking, read on Admin → Analytics
+app.use('/api/dropmms', dropmmsRouter);         // DropMMS: Desi MMS forum browser & multi-iframe topic resolver
 app.use('/api/continue-watching', continueWatchingRouter); // cross-device Continue Watching + audio language memory
 app.use('/api/site-settings', siteSettingsRouter); // admin-controlled site visibility toggles (e.g. Stories rail)
 
