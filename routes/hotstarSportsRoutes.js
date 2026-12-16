@@ -7,7 +7,6 @@
  */
 import crypto from "crypto";
 import express from "express";
-import { fetchHotstarViaPool } from "./hotstarProxy.js";
 
 const router = express.Router();
 
@@ -44,27 +43,11 @@ function baseHeaders(platform, deviceId, token = "") {
 }
 
 async function hsFetch(url, options) {
-  let directStatus = 0;
-  try {
-    const res = await fetch(url, { ...options, signal: AbortSignal.timeout(8000) });
-    if (res.ok) return res;
-    directStatus = res.status;
-    res.body?.cancel().catch(() => {});
-  } catch {
-    /* fall through to Indian proxy pool */
-  }
-
-  // Fallback through Indian proxy pool when direct host IP gets geo-404 / 403 / 47x or fails.
-  const proxied = await fetchHotstarViaPool(
-    url,
-    options.headers,
-    15_000,
-    (s, r) => s >= 200 && s < 300 && /json/i.test(r?.headers?.get("content-type") || "")
-  );
-  if (proxied?.res?.ok) return proxied.res;
-  const status = proxied?.res?.status || directStatus || 0;
-  proxied?.res?.body?.cancel().catch(() => {});
-  throw new Error(`Hotstar unavailable (${status})`);
+  const res = await fetch(url, { ...options, signal: AbortSignal.timeout(5000) });
+  if (res.ok) return res;
+  const status = res.status;
+  res.body?.cancel().catch(() => {});
+  throw new Error(`Hotstar HTTP ${status}`);
 }
 
 function normalizeTagList(ci) {
@@ -236,24 +219,34 @@ async function fetchFreshSportsPosters() {
   return extractHotstarSportsItems(webJson, androidJson);
 }
 
-async function refreshCache() {
-  inflight ||= fetchFreshSportsPosters().finally(() => {
-    inflight = null;
-  });
-  const items = await inflight;
-  if (items.length || !cache.data) cache = { at: Date.now(), data: items };
-  return cache.data || items;
-}
+const FAIL_CACHE_MS = 2 * 60_000;
+let lastErr = { at: 0, message: "" };
 
-// Keep Hotstar sports posters warm in the background so /sports loads instantaneously.
-setTimeout(() => { refreshCache().catch(() => {}); }, 18_000).unref();
-setInterval(() => { refreshCache().catch(() => {}); }, 4 * 60_000).unref();
+async function refreshCache() {
+  inflight ||= fetchFreshSportsPosters()
+    .then((items) => {
+      lastErr = { at: 0, message: "" };
+      if (items.length || !cache.data) cache = { at: Date.now(), data: items };
+      return cache.data || items;
+    })
+    .catch((err) => {
+      lastErr = { at: Date.now(), message: err?.message || "Hotstar scrape failed" };
+      throw err;
+    })
+    .finally(() => {
+      inflight = null;
+    });
+  return inflight;
+}
 
 router.get("/", async (req, res) => {
   const bypass = req.query.fresh === "1";
   if (!bypass && cache.data && Date.now() - cache.at < CACHE_TTL_MS) {
     res.set("Cache-Control", "public, max-age=120");
     return res.json({ ok: true, fetchedAt: cache.at, cached: true, items: cache.data });
+  }
+  if (!bypass && !cache.data && lastErr.at && Date.now() - lastErr.at < FAIL_CACHE_MS) {
+    return res.json({ ok: false, error: lastErr.message, items: [] });
   }
 
   try {
