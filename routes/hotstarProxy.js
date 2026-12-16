@@ -175,7 +175,12 @@ async function fetchThroughPool(url, headers, ms, accept) {
         throw e;
       }
       if (blocked(res.status) || res.status >= 500) { res.body?.cancel().catch(() => {}); drop(p); throw new Error(String(res.status)); }
-      if (accept && !accept(res.status)) { res.body?.cancel().catch(() => {}); throw new Error(String(res.status)); }
+      if (accept && !accept(res.status, res)) {
+        res.body?.cancel().catch(() => {});
+        const at = ready.indexOf(p);
+        if (at !== -1 && ready.length > 1) { ready.splice(at, 1); ready.push(p); }
+        throw new Error(String(res.status));
+      }
       return { res, proxy: p, i };
     });
 

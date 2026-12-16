@@ -55,7 +55,12 @@ async function hsFetch(url, options) {
   }
 
   // Fallback through Indian proxy pool when direct host IP gets geo-404 / 403 / 47x or fails.
-  const proxied = await fetchHotstarViaPool(url, options.headers, 12_000, (s) => s >= 200 && s < 300);
+  const proxied = await fetchHotstarViaPool(
+    url,
+    options.headers,
+    15_000,
+    (s, r) => s >= 200 && s < 300 && /json/i.test(r?.headers?.get("content-type") || "")
+  );
   if (proxied?.res?.ok) return proxied.res;
   const status = proxied?.res?.status || directStatus || 0;
   proxied?.res?.body?.cancel().catch(() => {});
@@ -231,6 +236,19 @@ async function fetchFreshSportsPosters() {
   return extractHotstarSportsItems(webJson, androidJson);
 }
 
+async function refreshCache() {
+  inflight ||= fetchFreshSportsPosters().finally(() => {
+    inflight = null;
+  });
+  const items = await inflight;
+  if (items.length || !cache.data) cache = { at: Date.now(), data: items };
+  return cache.data || items;
+}
+
+// Keep Hotstar sports posters warm in the background so /sports loads instantaneously.
+setTimeout(() => { refreshCache().catch(() => {}); }, 18_000).unref();
+setInterval(() => { refreshCache().catch(() => {}); }, 4 * 60_000).unref();
+
 router.get("/", async (req, res) => {
   const bypass = req.query.fresh === "1";
   if (!bypass && cache.data && Date.now() - cache.at < CACHE_TTL_MS) {
@@ -239,11 +257,7 @@ router.get("/", async (req, res) => {
   }
 
   try {
-    inflight ||= fetchFreshSportsPosters().finally(() => {
-      inflight = null;
-    });
-    const items = await inflight;
-    cache = { at: Date.now(), data: items };
+    const items = await refreshCache();
     res.set("Cache-Control", "public, max-age=120");
     return res.json({ ok: true, fetchedAt: cache.at, cached: false, items });
   } catch (err) {
