@@ -62,6 +62,7 @@ import analyticsRouter from './routes/analyticsRoutes.js';
 import qrLoginRouter from './routes/qrLoginRoutes.js';
 import hotstarProxy from './routes/hotstarProxy.js';
 import hsDirect from './routes/hsDirect.js';
+import hotstarSportsRouter from './routes/hotstarSportsRoutes.js';
 import continueWatchingRouter from './routes/continueWatchingRoutes.js';
 import siteSettingsRouter from './routes/siteSettingsRoutes.js';
 import { validateGoogleEnv } from './utils/googleOAuth.js';
@@ -205,6 +206,7 @@ const corsOptions = {
    embeds it, and this route answers any origin itself. */
 app.use('/api/hs-proxy', hotstarProxy);
 app.use('/api/hs-direct', hsDirect);   // Hotstar live CDN, served from this box itself
+app.use('/api/hotstar-sports', hotstarSportsRouter); // Live Hotstar sports cover & mobile posters
 
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions));

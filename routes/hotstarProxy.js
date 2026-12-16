@@ -152,6 +152,10 @@ setInterval(recheck, RECHECK_MS).unref();
    costs nothing instead of a timeout. The winner moves to the front, and any
    that failed outright are dropped. With none ready it waits briefly for the
    background search before giving up. */
+export async function fetchHotstarViaPool(url, headers, ms) {
+  return fetchThroughPool(url, headers, ms);
+}
+
 async function fetchThroughPool(url, headers, ms) {
   for (let round = 0; round < 3; round++) {
     if (!ready.length) await Promise.race([topUp(), new Promise((r) => setTimeout(r, 10_000))]);
