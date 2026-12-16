@@ -18,6 +18,9 @@ import { scrapeHotstarSportsPosters } from "../routes/hotstarSportsRoutes.js";
 
 const DEFAULT_TARGETS = [
   "https://api.1anchormovies.buzz",
+];
+const ALL_TARGETS = [
+  "https://api.1anchormovies.buzz",
   "https://movies1-backend.onrender.com",
 ];
 
@@ -55,7 +58,11 @@ async function resolveAuthHeaders() {
 
 async function main() {
   const targetArg = argValue("--target");
-  const targets = targetArg ? [targetArg.replace(/\/$/, "")] : DEFAULT_TARGETS;
+  const targets = targetArg
+    ? [targetArg.replace(/\/$/, "")]
+    : process.argv.includes("--all")
+      ? ALL_TARGETS
+      : DEFAULT_TARGETS;
   const ttlMinutes = Math.min(720, Math.max(10, Number(argValue("--ttl")) || 360));
 
   console.log("Scraping Hotstar live sports posters...");
