@@ -1,12 +1,15 @@
 /* Hotstar sports live posters (/in/sports).
  *
- * Fetches Hotstar's public sports BFF page for web (widescreen -i cover poster
- * and -h card thumbnail) and android (vertical/4:3 -b mobile poster) using a
- * guest session token from /freshstart. Cached in memory for 5 minutes so
- * sports pages never wait on Hotstar or spam its API.
+ * GET    /         Returns live Hotstar sports posters (synced snapshot in
+ *                  MongoDB if unexpired, otherwise direct Hotstar BFF scrape).
+ * POST   /         Admin / sync-key pushes a fresh snapshot from a non-blocked
+ *                  connection, persisted in MongoDB for both VPS and Render.
+ * DELETE /         Admin / sync-key clears the stored snapshot.
  */
 import crypto from "crypto";
 import express from "express";
+import mongoose from "mongoose";
+import { emailFrom, requireAdmin } from "./serverOrderRoutes.js";
 
 const router = express.Router();
 
@@ -16,6 +19,23 @@ const IMG_BASE = "https://img10.hotstar.com/image/upload";
 const APP_VER = "26.12.07.0";
 const APP_NUM = "261207000";
 const CACHE_TTL_MS = 5 * 60_000;
+const FAIL_CACHE_MS = 2 * 60_000;
+const DEFAULT_SYNC_TTL_MIN = 360; // 6 hours
+const HS_IMG_HOST = /^https:\/\/img(?:\d+)?\.hotstar\.com\/[^\s]+$/i;
+
+const snapshotSchema = new mongoose.Schema(
+  {
+    key: { type: String, required: true, unique: true },
+    items: { type: Array, default: [] },
+    fetchedAt: { type: Number, default: 0 },
+    expiresAt: { type: Number, default: 0 },
+    updatedBy: { type: String, default: "" },
+  },
+  { timestamps: true }
+);
+const HotstarSportsSnapshot =
+  mongoose.models.hotstarSportsSnapshot ||
+  mongoose.model("hotstarSportsSnapshot", snapshotSchema);
 
 const hsImgUrl = (src, transform) => {
   const s = String(src || "").trim();
@@ -43,7 +63,7 @@ function baseHeaders(platform, deviceId, token = "") {
 }
 
 async function hsFetch(url, options) {
-  const res = await fetch(url, { ...options, signal: AbortSignal.timeout(5000) });
+  const res = await fetch(url, { ...options, signal: AbortSignal.timeout(8000) });
   if (res.ok) return res;
   const status = res.status;
   res.body?.cancel().catch(() => {});
@@ -187,10 +207,7 @@ export function extractHotstarSportsItems(webJson, androidJson) {
   return out;
 }
 
-let cache = { at: 0, data: null };
-let inflight = null;
-
-async function fetchFreshSportsPosters() {
+export async function scrapeHotstarSportsPosters() {
   const deviceId = crypto.randomUUID();
   const webRes = await hsFetch(FRESHSTART_URL, {
     method: "POST",
@@ -219,14 +236,94 @@ async function fetchFreshSportsPosters() {
   return extractHotstarSportsItems(webJson, androidJson);
 }
 
-const FAIL_CACHE_MS = 2 * 60_000;
+const cleanUrl = (u) => {
+  const s = String(u || "").trim().slice(0, 400);
+  return HS_IMG_HOST.test(s) ? s : "";
+};
+
+export function sanitizeSnapshotItems(rawItems) {
+  if (!Array.isArray(rawItems)) return [];
+  const out = [];
+  for (const raw of rawItems.slice(0, 40)) {
+    if (!raw || typeof raw !== "object") continue;
+    const title = String(raw.title || "").replace(/\s+/g, " ").trim().slice(0, 160);
+    if (!title) continue;
+    const coverPoster = cleanUrl(raw.coverPoster);
+    const mobilePoster = cleanUrl(raw.mobilePoster);
+    const cardPoster = cleanUrl(raw.cardPoster);
+    const titleLogo = cleanUrl(raw.titleLogo);
+    if (!coverPoster && !mobilePoster && !cardPoster) continue;
+    const tags = Array.isArray(raw.tags)
+      ? raw.tags.map((t) => String(t || "").trim().slice(0, 80)).filter(Boolean).slice(0, 8)
+      : [];
+    out.push({
+      id: String(raw.id || "").trim().slice(0, 64),
+      title,
+      tags,
+      description: String(raw.description || "").replace(/\s+/g, " ").trim().slice(0, 300),
+      isLive: true,
+      coverPoster: coverPoster || cardPoster || mobilePoster,
+      mobilePoster: mobilePoster || cardPoster || coverPoster,
+      cardPoster: cardPoster || coverPoster || mobilePoster,
+      titleLogo,
+    });
+  }
+  return out;
+}
+
+function timingSafeEquals(a, b) {
+  const ba = Buffer.from(String(a || ""));
+  const bb = Buffer.from(String(b || ""));
+  return ba.length > 0 && ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+}
+
+async function requireAdminOrSyncKey(req, res, next) {
+  const configuredKey = String(process.env.HOTSTAR_SYNC_KEY || "").trim();
+  const headerKey = String(req.headers["x-sync-key"] || "").trim();
+  if (configuredKey && headerKey && timingSafeEquals(headerKey, configuredKey)) {
+    req.syncActor = "sync-key";
+    return next();
+  }
+  return requireAdmin(req, res, async () => {
+    req.syncActor = (await emailFrom(req)) || "admin";
+    next();
+  });
+}
+
+let cache = { at: 0, expiresAt: 0, source: "", data: null };
+let inflight = null;
 let lastErr = { at: 0, message: "" };
+let dbCheckedAt = 0;
+
+async function loadDbSnapshot() {
+  if (mongoose.connection.readyState !== 1) return null;
+  if (Date.now() - dbCheckedAt < 30_000) return null;
+  dbCheckedAt = Date.now();
+  try {
+    const doc = await HotstarSportsSnapshot.findOne({ key: "live" }).lean();
+    if (!doc || !Array.isArray(doc.items) || !doc.items.length || Date.now() >= Number(doc.expiresAt || 0)) {
+      return null;
+    }
+    cache = {
+      at: Number(doc.fetchedAt || Date.now()),
+      expiresAt: Number(doc.expiresAt),
+      source: "sync",
+      data: doc.items,
+    };
+    return cache;
+  } catch {
+    return null;
+  }
+}
 
 async function refreshCache() {
-  inflight ||= fetchFreshSportsPosters()
+  inflight ||= scrapeHotstarSportsPosters()
     .then((items) => {
       lastErr = { at: 0, message: "" };
-      if (items.length || !cache.data) cache = { at: Date.now(), data: items };
+      const now = Date.now();
+      if (items.length || !cache.data) {
+        cache = { at: now, expiresAt: now + CACHE_TTL_MS, source: "direct", data: items };
+      }
       return cache.data || items;
     })
     .catch((err) => {
@@ -241,25 +338,69 @@ async function refreshCache() {
 
 router.get("/", async (req, res) => {
   const bypass = req.query.fresh === "1";
-  if (!bypass && cache.data && Date.now() - cache.at < CACHE_TTL_MS) {
+  const now = Date.now();
+  const syncValid = cache.source === "sync" && cache.data?.length && now < cache.expiresAt;
+  const directValid = cache.source === "direct" && cache.data && now - cache.at < CACHE_TTL_MS;
+
+  if (!bypass && (syncValid || directValid)) {
     res.set("Cache-Control", "public, max-age=120");
-    return res.json({ ok: true, fetchedAt: cache.at, cached: true, items: cache.data });
+    return res.json({ ok: true, source: cache.source, fetchedAt: cache.at, cached: true, items: cache.data });
   }
-  if (!bypass && !cache.data && lastErr.at && Date.now() - lastErr.at < FAIL_CACHE_MS) {
+
+  if (!bypass) {
+    const dbHit = await loadDbSnapshot();
+    if (dbHit) {
+      res.set("Cache-Control", "public, max-age=120");
+      return res.json({ ok: true, source: "sync", fetchedAt: dbHit.at, cached: true, items: dbHit.data });
+    }
+  }
+
+  if (!bypass && !cache.data && lastErr.at && now - lastErr.at < FAIL_CACHE_MS) {
     return res.json({ ok: false, error: lastErr.message, items: [] });
   }
 
   try {
     const items = await refreshCache();
     res.set("Cache-Control", "public, max-age=120");
-    return res.json({ ok: true, fetchedAt: cache.at, cached: false, items });
+    return res.json({ ok: true, source: "direct", fetchedAt: cache.at, cached: false, items });
   } catch (err) {
     if (cache.data) {
       res.set("Cache-Control", "public, max-age=60");
-      return res.json({ ok: true, fetchedAt: cache.at, stale: true, items: cache.data });
+      return res.json({ ok: true, source: cache.source || "stale", fetchedAt: cache.at, stale: true, items: cache.data });
     }
     return res.json({ ok: false, error: err?.message || "Hotstar scrape failed", items: [] });
   }
+});
+
+router.post("/", requireAdminOrSyncKey, async (req, res) => {
+  const items = sanitizeSnapshotItems(req.body?.items);
+  if (!items.length) {
+    return res.status(400).json({ ok: false, error: "At least one valid Hotstar sports item is required" });
+  }
+  const ttlMin = Math.min(720, Math.max(10, Number(req.body?.ttlMinutes) || DEFAULT_SYNC_TTL_MIN));
+  const fetchedAt = Date.now();
+  const expiresAt = fetchedAt + ttlMin * 60_000;
+  cache = { at: fetchedAt, expiresAt, source: "sync", data: items };
+  lastErr = { at: 0, message: "" };
+  dbCheckedAt = fetchedAt;
+
+  if (mongoose.connection.readyState === 1) {
+    await HotstarSportsSnapshot.findOneAndUpdate(
+      { key: "live" },
+      { key: "live", items, fetchedAt, expiresAt, updatedBy: req.syncActor || "admin" },
+      { upsert: true }
+    );
+  }
+  return res.json({ ok: true, count: items.length, fetchedAt, expiresAt });
+});
+
+router.delete("/", requireAdminOrSyncKey, async (_req, res) => {
+  cache = { at: 0, expiresAt: 0, source: "", data: null };
+  dbCheckedAt = 0;
+  if (mongoose.connection.readyState === 1) {
+    await HotstarSportsSnapshot.deleteOne({ key: "live" });
+  }
+  return res.json({ ok: true });
 });
 
 export default router;
