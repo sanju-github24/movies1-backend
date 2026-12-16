@@ -206,7 +206,6 @@ const corsOptions = {
    embeds it, and this route answers any origin itself. */
 app.use('/api/hs-proxy', hotstarProxy);
 app.use('/api/hs-direct', hsDirect);   // Hotstar live CDN, served from this box itself
-app.use('/api/hotstar-sports', hotstarSportsRouter); // Live Hotstar sports cover & mobile posters
 
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions));
@@ -959,6 +958,7 @@ app.use('/api/ph', phRouter);                   // Pornhub (p-api): trending, ra
 app.use('/api/dropmms', dropmmsRouter);         // DropMMS: Desi MMS forum browser & multi-iframe topic resolver
 app.use('/api/continue-watching', continueWatchingRouter); // cross-device Continue Watching + audio language memory
 app.use('/api/site-settings', siteSettingsRouter); // admin-controlled site visibility toggles (e.g. Stories rail)
+app.use('/api/hotstar-sports', hotstarSportsRouter); // Live Hotstar sports cover & mobile posters
 
 async function fetchBCCI(url) {
   const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
