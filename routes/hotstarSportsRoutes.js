@@ -21,7 +21,7 @@ const APP_NUM = "261207000";
 const CACHE_TTL_MS = 5 * 60_000;
 const FAIL_CACHE_MS = 2 * 60_000;
 const DEFAULT_SYNC_TTL_MIN = 360; // 6 hours
-const HS_IMG_HOST = /^https:\/\/img(?:\d+)?\.hotstar\.com\/[^\s]+$/i;
+const HTTPS_IMG = /^https:\/\/[^\s]+$/i;
 
 const snapshotSchema = new mongoose.Schema(
   {
@@ -237,8 +237,8 @@ export async function scrapeHotstarSportsPosters() {
 }
 
 const cleanUrl = (u) => {
-  const s = String(u || "").trim().slice(0, 400);
-  return HS_IMG_HOST.test(s) ? s : "";
+  const s = String(u || "").trim().slice(0, 600);
+  return HTTPS_IMG.test(s) ? s : "";
 };
 
 export function sanitizeSnapshotItems(rawItems) {
@@ -373,10 +373,27 @@ router.get("/", async (req, res) => {
 });
 
 router.post("/", requireAdminOrSyncKey, async (req, res) => {
-  const items = sanitizeSnapshotItems(req.body?.items);
-  if (!items.length) {
-    return res.status(400).json({ ok: false, error: "At least one valid Hotstar sports item is required" });
+  const rawList = Array.isArray(req.body?.items)
+    ? req.body.items
+    : req.body?.success?.page
+      ? extractHotstarSportsItems(req.body, null)
+      : [];
+  const incoming = sanitizeSnapshotItems(rawList);
+  if (!incoming.length) {
+    return res.status(400).json({ ok: false, error: "At least one valid sports poster item is required" });
   }
+
+  let items = incoming;
+  if (req.body?.merge) {
+    const existing = (cache.source === "sync" && cache.data?.length && Date.now() < cache.expiresAt)
+      ? cache.data
+      : ((await loadDbSnapshot())?.data || []);
+    const map = new Map();
+    for (const prev of existing) map.set(String(prev.title || "").toLowerCase(), prev);
+    for (const next of incoming) map.set(String(next.title || "").toLowerCase(), next);
+    items = [...map.values()].slice(0, 40);
+  }
+
   const ttlMin = Math.min(720, Math.max(10, Number(req.body?.ttlMinutes) || DEFAULT_SYNC_TTL_MIN));
   const fetchedAt = Date.now();
   const expiresAt = fetchedAt + ttlMin * 60_000;
@@ -391,16 +408,36 @@ router.post("/", requireAdminOrSyncKey, async (req, res) => {
       { upsert: true }
     );
   }
-  return res.json({ ok: true, count: items.length, fetchedAt, expiresAt });
+  return res.json({ ok: true, count: items.length, fetchedAt, expiresAt, items });
 });
 
-router.delete("/", requireAdminOrSyncKey, async (_req, res) => {
+router.delete("/", requireAdminOrSyncKey, async (req, res) => {
+  const titleTarget = String(req.query.title || "").trim().toLowerCase();
+  if (titleTarget) {
+    const existing = (cache.source === "sync" && cache.data?.length)
+      ? cache.data
+      : ((await loadDbSnapshot())?.data || []);
+    const next = existing.filter((x) => String(x.title || "").trim().toLowerCase() !== titleTarget);
+    if (next.length) {
+      const now = Date.now();
+      const expiresAt = cache.expiresAt > now ? cache.expiresAt : now + DEFAULT_SYNC_TTL_MIN * 60_000;
+      cache = { at: now, expiresAt, source: "sync", data: next };
+      if (mongoose.connection.readyState === 1) {
+        await HotstarSportsSnapshot.findOneAndUpdate(
+          { key: "live" },
+          { items: next, fetchedAt: now, expiresAt, updatedBy: req.syncActor || "admin" },
+          { upsert: true }
+        );
+      }
+      return res.json({ ok: true, count: next.length, items: next });
+    }
+  }
   cache = { at: 0, expiresAt: 0, source: "", data: null };
   dbCheckedAt = 0;
   if (mongoose.connection.readyState === 1) {
     await HotstarSportsSnapshot.deleteOne({ key: "live" });
   }
-  return res.json({ ok: true });
+  return res.json({ ok: true, count: 0, items: [] });
 });
 
 export default router;
