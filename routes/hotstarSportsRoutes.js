@@ -44,22 +44,20 @@ function baseHeaders(platform, deviceId, token = "") {
 }
 
 async function hsFetch(url, options) {
+  let directStatus = 0;
   try {
     const res = await fetch(url, { ...options, signal: AbortSignal.timeout(8000) });
     if (res.ok) return res;
-    if (res.status !== 403 && !(res.status >= 470 && res.status < 480)) {
-      res.body?.cancel().catch(() => {});
-      throw new Error(`Hotstar HTTP ${res.status}`);
-    }
+    directStatus = res.status;
     res.body?.cancel().catch(() => {});
-  } catch (err) {
-    if (err?.message?.startsWith("Hotstar HTTP ")) throw err;
+  } catch {
+    /* fall through to Indian proxy pool */
   }
 
-  // Fallback through Indian proxy pool if direct host IP is geo/ASN filtered.
-  const proxied = await fetchHotstarViaPool(url, options.headers, 12_000);
+  // Fallback through Indian proxy pool when direct host IP gets geo-404 / 403 / 47x or fails.
+  const proxied = await fetchHotstarViaPool(url, options.headers, 12_000, (s) => s >= 200 && s < 300);
   if (proxied?.res?.ok) return proxied.res;
-  const status = proxied?.res?.status || 0;
+  const status = proxied?.res?.status || directStatus || 0;
   proxied?.res?.body?.cancel().catch(() => {});
   throw new Error(`Hotstar unavailable (${status})`);
 }

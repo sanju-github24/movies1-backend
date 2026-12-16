@@ -152,11 +152,11 @@ setInterval(recheck, RECHECK_MS).unref();
    costs nothing instead of a timeout. The winner moves to the front, and any
    that failed outright are dropped. With none ready it waits briefly for the
    background search before giving up. */
-export async function fetchHotstarViaPool(url, headers, ms) {
-  return fetchThroughPool(url, headers, ms);
+export async function fetchHotstarViaPool(url, headers, ms, accept) {
+  return fetchThroughPool(url, headers, ms, accept);
 }
 
-async function fetchThroughPool(url, headers, ms) {
+async function fetchThroughPool(url, headers, ms, accept) {
   for (let round = 0; round < 3; round++) {
     if (!ready.length) await Promise.race([topUp(), new Promise((r) => setTimeout(r, 10_000))]);
     const pick = ready.slice(0, RACE);
@@ -175,6 +175,7 @@ async function fetchThroughPool(url, headers, ms) {
         throw e;
       }
       if (blocked(res.status) || res.status >= 500) { res.body?.cancel().catch(() => {}); drop(p); throw new Error(String(res.status)); }
+      if (accept && !accept(res.status)) { res.body?.cancel().catch(() => {}); throw new Error(String(res.status)); }
       return { res, proxy: p, i };
     });
 
