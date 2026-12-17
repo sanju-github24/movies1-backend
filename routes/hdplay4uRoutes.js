@@ -21,6 +21,7 @@
 // =====================================================================
 
 import express from 'express';
+import crypto from 'node:crypto';
 import { once } from 'node:events';
 import ProviderMapping from '../models/ProviderMapping.js';
 import { domainOf } from '../utils/siteDomains.js';
@@ -34,6 +35,7 @@ const router = express.Router();
 
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
 const DEFAULT_SEAL_KEY = 'pa4u-stream-seal-v1';
+const UNLOCK_PEPPER = 'f7329be5140bfa12d1865b74cb5b39a310bf83344e86a977dce89065d549f926';
 const RESOLVE_TTL_MS = 15 * 60_000;
 const MASTER_TTL_MS = 15 * 60_000;
 const TMDB_TTL_MS = 24 * 3600_000;
@@ -88,6 +90,68 @@ function unsealUrl(sealed, key = DEFAULT_SEAL_KEY) {
     out += String.fromCharCode(buf[i] ^ k.charCodeAt(i % k.length));
   }
   return /^https?:\/\/|^\//.test(out) ? out : '';
+}
+
+/**
+ * Decrypt hdplay4u v2 challenge-locked payloads (`k: { v: 2, s, c, m, b }`).
+ * Finds nonce n in 0..m where SHA-256(s + n) === c, derives key SHA-256(s:n:pepper),
+ * decrypts 32-byte SHA-256 counter XOR stream of base64 b, and applies JSON patches onto target.
+ */
+function unlockPaPayload(target, k) {
+  if (!target || !k || Number(k.v) !== 2 || !k.c || !k.b) return false;
+  try {
+    const targetDigest = Buffer.from(String(k.c), 'hex');
+    if (targetDigest.length !== 32) return false;
+    const salt = String(k.s || '');
+    const maxNonce = Math.max(0, Math.min(1_000_000, Number(k.m) || 0));
+    let solvedNonce = -1;
+    for (let n = 0; n <= maxNonce; n++) {
+      const h = crypto.createHash('sha256').update(`${salt}${n}`).digest();
+      if (h.equals(targetDigest)) {
+        solvedNonce = n;
+        break;
+      }
+    }
+    if (solvedNonce < 0) return false;
+
+    const key = crypto
+      .createHash('sha256')
+      .update(`${salt}:${solvedNonce}:${UNLOCK_PEPPER}`)
+      .digest();
+
+    const cipher = Buffer.from(String(k.b), 'base64');
+    const plain = Buffer.allocUnsafe(cipher.length);
+    const counter = Buffer.allocUnsafe(4);
+    for (let offset = 0, blk = 0; offset < cipher.length; offset += 32, blk++) {
+      counter.writeUInt32BE(blk >>> 0, 0);
+      const pad = crypto.createHash('sha256').update(key).update(counter).digest();
+      const end = Math.min(32, cipher.length - offset);
+      for (let j = 0; j < end; j++) {
+        plain[offset + j] = cipher[offset + j] ^ pad[j];
+      }
+    }
+
+    const patches = JSON.parse(plain.toString('utf8'));
+    if (!Array.isArray(patches)) return false;
+    for (const entry of patches) {
+      if (!Array.isArray(entry) || entry.length < 2 || !Array.isArray(entry[0]) || !entry[0].length) continue;
+      const [patchPath, val] = entry;
+      let cur = target[patchPath[0]];
+      if (!cur || typeof cur !== 'object') continue;
+      for (let i = 1; i < patchPath.length - 1; i++) {
+        const seg = patchPath[i];
+        if (cur[seg] == null || typeof cur[seg] !== 'object') {
+          cur[seg] = typeof patchPath[i + 1] === 'number' ? [] : {};
+        }
+        cur = cur[seg];
+      }
+      cur[patchPath[patchPath.length - 1]] = val;
+    }
+    return true;
+  } catch (err) {
+    console.warn(`[hdplay4u] unlockPaPayload error: ${err.message}`);
+    return false;
+  }
 }
 
 function absolutize(u, root) {
@@ -671,7 +735,15 @@ export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', ye
       return empty;
     }
 
+    if (paPlay.k && !seriesSnap) {
+      unlockPaPayload({ p: paPlay, c: paSeries || {} }, paPlay.k);
+      delete paPlay.k;
+    }
+
     const isSeries = Boolean(paPlay.item.is_series || paSeries);
+    const rawPathname = (() => { try { return new URL(resolvedPageUrl).pathname; } catch { return ''; } })();
+    const canonicalWatchPath = isSeries ? rawPathname.replace(/\/s-\d+\/ep-\d+$/i, '') : rawPathname;
+
     let episodeRecord = null;
     if (isSeries) {
       episodeRecord = paSeries?.seasons?.[String(se)]?.episodes?.[String(ep)] || null;
@@ -696,6 +768,52 @@ export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', ye
         resolveCache.set(key, missEp, 5 * 60_000);
         return missEp;
       }
+
+      // Multi-season shows lazily omit hls for non-active seasons until ?part=1 is fetched and unlocked.
+      const hasInlineStream = pageMatchesRequested && Array.isArray(paPlay.streams) && paPlay.streams.some((s) => unsealUrl(s?.m3u8_url, sealKey));
+      if (!hasInlineStream && !unsealUrl(episodeRecord?.hls, sealKey) && canonicalWatchPath) {
+        const epPath = `${canonicalWatchPath.replace(/\/+$/, '')}/s-${pad2(se)}/ep-${pad2(ep)}`;
+        try {
+          const partRes = await fetchSiteText(`${epPath}?part=1`).catch(() => null);
+          if (partRes?.ok && partRes.text) {
+            const partJson = JSON.parse(partRes.text);
+            if (partJson?.k) unlockPaPayload({ x: partJson }, partJson.k);
+            if (partJson?.e && typeof partJson.e === 'object') {
+              for (const [kSep, epVal] of Object.entries(partJson.e)) {
+                const [sNum, eNum] = kSep.split(':');
+                const targetEp = paSeries?.seasons?.[sNum]?.episodes?.[eNum];
+                if (targetEp && epVal?.hls) {
+                  targetEp.hls = epVal.hls;
+                  if (epVal.thumbs_vtt) targetEp.thumbs_vtt = epVal.thumbs_vtt;
+                  if (epVal.thumbs_sprite) targetEp.thumbs_sprite = epVal.thumbs_sprite;
+                }
+              }
+              episodeRecord = paSeries?.seasons?.[String(se)]?.episodes?.[String(ep)] || episodeRecord;
+            }
+          }
+        } catch { /* fallback to full episode HTML below if needed */ }
+
+        if (!unsealUrl(episodeRecord?.hls, sealKey)) {
+          try {
+            const epHtmlRes = await fetchSiteText(epPath).catch(() => null);
+            if (epHtmlRes?.ok && epHtmlRes.text.includes('__PA_PLAY__')) {
+              const epPlay = extractWindowJson(epHtmlRes.text, '__PA_PLAY__');
+              const epSeries = extractWindowJson(epHtmlRes.text, '__PA_SERIES__');
+              if (epPlay?.k) unlockPaPayload({ p: epPlay, c: epSeries || {} }, epPlay.k);
+              const fetchedEp = epSeries?.seasons?.[String(se)]?.episodes?.[String(ep)];
+              if (fetchedEp?.hls && episodeRecord) {
+                episodeRecord.hls = fetchedEp.hls;
+                episodeRecord.thumbs_vtt = fetchedEp.thumbs_vtt || episodeRecord.thumbs_vtt;
+                episodeRecord.thumbs_sprite = fetchedEp.thumbs_sprite || episodeRecord.thumbs_sprite;
+              } else if (Array.isArray(epPlay?.streams) && epPlay.streams[0]?.m3u8_url && episodeRecord) {
+                episodeRecord.hls = epPlay.streams[0].m3u8_url;
+                episodeRecord.thumbs_vtt = epPlay.streams[0].thumbs_vtt_url || episodeRecord.thumbs_vtt;
+                episodeRecord.thumbs_sprite = epPlay.streams[0].thumbs_sprite_url || episodeRecord.thumbs_sprite;
+              }
+            }
+          } catch { /* ignore */ }
+        }
+      }
     }
 
     const rawStreams = [];
@@ -716,7 +834,8 @@ export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', ye
           qualities: Array.isArray(s.qualities) ? s.qualities : (paPlay.item.qualities || []),
         });
       }
-    } else if (episodeRecord?.hls) {
+    }
+    if (!rawStreams.length && episodeRecord?.hls) {
       const masterUrl = unsealUrl(episodeRecord.hls, sealKey);
       if (masterUrl) {
         rawStreams.push({
@@ -752,8 +871,6 @@ export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', ye
     const resolvedYear = yearOf(paPlay.movie?.release_date || paPlay.item.release_date || wantYear) || null;
     const resolvedImdb = paPlay.item.imdb_id || paPlay.movie?.imdb_id || paSeries?.imdb_id || wantImdb;
     const resolvedTmdb = Number(paPlay.item.tmdb_id || paPlay.movie?.tmdb_id || tmdbId || 0) || null;
-    const rawPathname = (() => { try { return new URL(resolvedPageUrl).pathname; } catch { return ''; } })();
-    const canonicalWatchPath = isSeries ? rawPathname.replace(/\/s-\d+\/ep-\d+$/i, '') : rawPathname;
 
     if (isSeries && canonicalWatchPath && paSeries?.seasons && !seriesSnap) {
       seriesCache.set(canonicalWatchPath, {
