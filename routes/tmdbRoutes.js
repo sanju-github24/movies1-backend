@@ -68,18 +68,70 @@ export const fetchImdbRating = async (imdbId) => {
   return rating;
 };
 
-// ── Axios with retry ──────────────────────────────────────────────────────────
+// ── Axios with retry + Cloudflare Worker relay fallback ───────────────────────
+// On Indian VPS hosts where ISP/routing drops api.themoviedb.org (ETIMEDOUT),
+// fall back transparently through the Cloudflare Worker relay and remember the
+// block for 10 minutes so subsequent searches respond immediately.
+const TMDB_RELAY = (process.env.TMDB_RELAY_URL || 'https://jtv-proxy.sanjusanjay0444.workers.dev/').replace(/\/?$/, '/');
+const DIRECT_BLOCK_TTL = 10 * 60 * 1000;
+let _tmdbDirectBlockedUntil = 0;
+
+function buildFullUrl(rawUrl, params) {
+  const u = new URL(rawUrl);
+  if (params && typeof params === 'object') {
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== '') {
+        u.searchParams.set(k, String(v));
+      }
+    }
+  }
+  return u.toString();
+}
+
 const axiosWithRetry = async (config, retries = 3, delay = 500) => {
+  const method = String(config?.method || 'get').toLowerCase();
+  const rawUrl = String(config?.url || '');
+  const isTmdbGet = method === 'get' && /^https:\/\/api\.themoviedb\.org\//i.test(rawUrl);
+
+  const viaRelay = async () => {
+    const fullUrl = buildFullUrl(rawUrl, config.params);
+    const relayUrl = `${TMDB_RELAY}?url=${encodeURIComponent(fullUrl)}`;
+    for (let j = 0; j < 2; j++) {
+      try {
+        return await axios({ ...config, url: relayUrl, params: undefined, timeout: config.timeout || 10000 });
+      } catch (e) {
+        if (j === 1 || (e.response?.status && e.response.status < 500 && e.response.status !== 429)) throw e;
+        await new Promise((r) => setTimeout(r, 300));
+      }
+    }
+  };
+
+  if (isTmdbGet && Date.now() < _tmdbDirectBlockedUntil) {
+    return viaRelay();
+  }
+
   for (let i = 0; i < retries; i++) {
     try {
-      return await axios(config);
+      return await axios({
+        ...config,
+        ...(isTmdbGet ? { timeout: Math.min(config.timeout || 10000, 3500) } : {}),
+      });
     } catch (err) {
-      const isRetryable =
+      const netBlocked =
         err.code === "ECONNRESET" ||
         err.code === "ECONNABORTED" ||
         err.code === "ETIMEDOUT" ||
         err.code === "ENOTFOUND" ||
-        err.code === "EAI_AGAIN" ||
+        err.code === "EAI_AGAIN";
+
+      if (isTmdbGet && netBlocked) {
+        _tmdbDirectBlockedUntil = Date.now() + DIRECT_BLOCK_TTL;
+        console.warn(`[TMDB] Direct ${err.code || err.message} — switching to TMDB relay for 10m`);
+        return viaRelay();
+      }
+
+      const isRetryable =
+        netBlocked ||
         (err.response?.status >= 500 && err.response?.status < 600) ||
         err.response?.status === 429;
 
@@ -598,7 +650,7 @@ router.get('/tmdb-trending', async (req, res) => {
   const time_window = req.query.time_window||'week';
   const page = req.query.page||1;
   try {
-    const r = await axios.get(`${BASE_URL}trending/all/${time_window}`, { params:{ api_key:TMDB_API_KEY, page } });
+    const r = await axiosWithRetry({ method:'get', url:`${BASE_URL}trending/all/${time_window}`, params:{ api_key:TMDB_API_KEY, page } });
     const items    = (r.data.results||[]).map(item=>_normalise_list_item(item, item.media_type||'movie'));
     const enriched = await _enrich_batch(items, 6);
     res.json({ success:true, page:r.data.page, total_pages:r.data.total_pages, results:enriched });
@@ -614,7 +666,7 @@ router.get('/tmdb-trending', async (req, res) => {
 router.get('/tmdb-popular', async (req, res) => {
   const page=req.query.page||1, region=req.query.region||'';
   try {
-    const r = await axios.get(`${BASE_URL}movie/popular`, { params:{ api_key:TMDB_API_KEY, page, region:region||undefined } });
+    const r = await axiosWithRetry({ method:'get', url:`${BASE_URL}movie/popular`, params:{ api_key:TMDB_API_KEY, page, region:region||undefined } });
     const items    = (r.data.results||[]).map(item=>_normalise_list_item(item,'movie'));
     const enriched = await _enrich_batch(items, 6);
     res.json({ success:true, page:r.data.page, total_pages:r.data.total_pages, results:enriched });
@@ -630,7 +682,7 @@ router.get('/tmdb-popular', async (req, res) => {
 router.get('/tmdb-popular-tv', async (req, res) => {
   const page=req.query.page||1;
   try {
-    const r = await axios.get(`${BASE_URL}tv/popular`, { params:{ api_key:TMDB_API_KEY, page } });
+    const r = await axiosWithRetry({ method:'get', url:`${BASE_URL}tv/popular`, params:{ api_key:TMDB_API_KEY, page } });
     const items    = (r.data.results||[]).map(item=>_normalise_list_item(item,'tv'));
     const enriched = await _enrich_batch(items, 6);
     res.json({ success:true, page:r.data.page, total_pages:r.data.total_pages, results:enriched });
@@ -656,7 +708,9 @@ router.get('/tmdb-regional', async (req, res) => {
   const min_votes = Math.max(parseInt(req.query.min_votes, 10) || 50, 0);
   const enrich    = req.query.enrich !== '0';
   try {
-    const r = await axios.get(`${BASE_URL}discover/${type}`, {
+    const r = await axiosWithRetry({
+      method:'get',
+      url:`${BASE_URL}discover/${type}`,
       params:{ api_key:TMDB_API_KEY, with_original_language:lang, sort_by, page, include_adult:false, 'vote_count.gte':min_votes }
     });
     const items    = (r.data.results||[]).map(item=>_normalise_list_item(item, type));
@@ -816,7 +870,7 @@ router.get('/tmdb-slug', async (req, res) => {
     const ym = want.match(/^(.+?)-((?:19|20)\d{2})$/);
     const base = ym ? ym[1] : want, year = ym ? ym[2] : '';
     const query = base.replace(/-+/g,' ');
-    const page = (type, p) => axios.get(`${BASE_URL}search/${type}`, { params:{ api_key:TMDB_API_KEY, query, page:p, include_adult:false }, timeout:10000 })
+    const page = (type, p) => axiosWithRetry({ method:'get', url:`${BASE_URL}search/${type}`, params:{ api_key:TMDB_API_KEY, query, page:p, include_adult:false }, timeout:10000 })
       .then((r) => (r.data.results||[]).map((it) => _normalise_list_item(it, type))).catch(() => []);
     const all = (await Promise.all(['movie','tv'].flatMap((t) => [1,2,3,4,5].map((p) => page(t,p))))).flat();
     let pool = all.filter((h) => { const sl = slugify(h.title); return sl === base || sl === want; });
@@ -853,7 +907,9 @@ router.get('/tmdb-trending-language', async (req, res) => {
   const today = new Date().toISOString().slice(0, 10);
   const from  = new Date(Date.now() - 365 * 24 * 3600 * 1000).toISOString().slice(0, 10);
   try {
-    const r = await axios.get(`${BASE_URL}discover/${type}`, {
+    const r = await axiosWithRetry({
+      method: 'get',
+      url: `${BASE_URL}discover/${type}`,
       params: {
         api_key: TMDB_API_KEY, with_original_language: lang, sort_by: 'popularity.desc',
         include_adult: false, 'vote_count.gte': 10,
@@ -863,7 +919,9 @@ router.get('/tmdb-trending-language', async (req, res) => {
     let items = (r.data.results || []).slice(0, limit).map(item => _normalise_list_item(item, type));
 
     if (items.length < limit) {
-      const fb = await axios.get(`${BASE_URL}discover/${type}`, {
+      const fb = await axiosWithRetry({
+        method: 'get',
+        url: `${BASE_URL}discover/${type}`,
         params: { api_key: TMDB_API_KEY, with_original_language: lang, sort_by: 'popularity.desc', include_adult: false, 'vote_count.gte': 50 }
       });
       const have = new Set(items.map(i => i.id));
