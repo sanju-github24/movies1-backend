@@ -449,6 +449,7 @@ export function createTelegramNotifier({
           rating: it.imdb_rating || '',
           overview: it.description || '',
           changeNote: ev.changeNote || '',
+          epTag: ev.epTag || it.epTag || '',
           facets: {
             langs: it.languages || [],
             qualities: it.qualities || [],

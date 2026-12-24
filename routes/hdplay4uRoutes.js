@@ -1142,6 +1142,61 @@ const latestSyncStatus = {
   error: '',
 };
 
+let hdplay4uNotifier = null;
+export const setHdplay4uNotifier = (fn) => {
+  hdplay4uNotifier = typeof fn === 'function' ? fn : null;
+};
+
+const LANG_NAME_MAP = {
+  hi: 'Hindi', hin: 'Hindi', hindi: 'Hindi',
+  ta: 'Tamil', tam: 'Tamil', tamil: 'Tamil',
+  te: 'Telugu', tel: 'Telugu', telugu: 'Telugu',
+  ml: 'Malayalam', mal: 'Malayalam', malayalam: 'Malayalam',
+  kn: 'Kannada', kan: 'Kannada', kannada: 'Kannada',
+  en: 'English', eng: 'English', english: 'English',
+  bn: 'Bengali', ben: 'Bengali', bengali: 'Bengali',
+  mr: 'Marathi', mar: 'Marathi', marathi: 'Marathi',
+  pa: 'Punjabi', pun: 'Punjabi', punjabi: 'Punjabi',
+  gu: 'Gujarati', guj: 'Gujarati', gujarati: 'Gujarati',
+  ko: 'Korean', kor: 'Korean', korean: 'Korean',
+  ja: 'Japanese', jpn: 'Japanese', japanese: 'Japanese',
+  es: 'Spanish', spa: 'Spanish', spanish: 'Spanish',
+  fr: 'French', fre: 'French', french: 'French',
+};
+
+function normLangs(arr = []) {
+  const out = [];
+  for (const raw of Array.isArray(arr) ? arr : []) {
+    const s = String(raw || '').trim();
+    if (!s || /^(?:n\/a|unknown|none|null|-)$/i.test(s)) continue;
+    const mapped = LANG_NAME_MAP[s.toLowerCase()] || (s.length > 2 ? s[0].toUpperCase() + s.slice(1) : s.toUpperCase());
+    if (mapped && !out.includes(mapped)) out.push(mapped);
+  }
+  return out;
+}
+
+const HD4U_QUAL_ORDER = ['480p', '720p', '1080p', '4K'];
+function normQuals(arr = []) {
+  const found = new Set();
+  for (const raw of Array.isArray(arr) ? arr : []) {
+    const s = String(raw || '').toLowerCase();
+    if (/\b480p?\b/.test(s)) found.add('480p');
+    if (/\b720p?\b/.test(s)) found.add('720p');
+    if (/\b1080p?\b/.test(s)) found.add('1080p');
+    if (/\b(2160p|4k)\b/.test(s)) found.add('4K');
+  }
+  return [...found].sort((a, b) => HD4U_QUAL_ORDER.indexOf(a) - HD4U_QUAL_ORDER.indexOf(b));
+}
+
+function slugifyTitle(title = '', year = '') {
+  const base = String(title || '').toLowerCase()
+    .replace(/&/g, ' and ').normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  const yr = String(year || '').match(/^(?:19|20)\d{2}$/) ? String(year) : '';
+  return yr && !base.endsWith(`-${yr}`) ? `${base}-${yr}` : base;
+}
+
 export function getHdplay4uLatestSyncStatus() {
   return { ...latestSyncStatus };
 }
@@ -1290,6 +1345,8 @@ export async function syncLatestHdplay4u({ pages = 2, warmLimit = 20, force = fa
         }
       }
 
+      const notifyEvents = [];
+
       const processCard = async (card, idx) => {
         const existing = existingByImdb.get(card.imdbId);
         const isAlreadyCompletePin = Boolean(
@@ -1302,6 +1359,7 @@ export async function syncLatestHdplay4u({ pages = 2, warmLimit = 20, force = fa
 
         if (isAlreadyCompletePin && !force) {
           stats.alreadyPinned += 1;
+          let warmedDoc = null;
           // Keep top fresh titles warm in resolveCache without redundant Mongo writes
           if (idx < warmLimit) {
             const warmKey = `v1:${existing.type}::${existing.tmdbId}:::0:1:1`;
@@ -1315,8 +1373,77 @@ export async function syncLatestHdplay4u({ pages = 2, warmLimit = 20, force = fa
                 season: 1,
                 episode: 1,
               }).catch(() => null);
-              if (warmed?.ok) stats.warmed += 1;
+              if (warmed?.ok) {
+                stats.warmed += 1;
+                warmedDoc = warmed;
+              }
             }
+          }
+
+          // Detect newly added languages, qualities, or seasons on already-pinned titles
+          const prevLangs = normLangs(existing.keys?.languages || []);
+          const prevQuals = normQuals(existing.keys?.qualities || []);
+          const prevSeasons = Array.isArray(existing.keys?.seasons) ? existing.keys.seasons : [];
+
+          const nextLangs = normLangs([
+            ...prevLangs,
+            ...(warmedDoc?.languages?.map((l) => l.name || l.code) || []),
+            ...(card.languages || []),
+          ]);
+          const nextQuals = normQuals([
+            ...prevQuals,
+            ...(warmedDoc?.qualities?.map((q) => q.label || q.slug) || []),
+            ...(card.qualities || []),
+          ]);
+          const nextSeasons = (existing.type === 'tv' && warmedDoc?.seasons)
+            ? Object.values(warmedDoc.seasons).sort((a, b) => a.number - b.number).map((s) => `S${s.number} (${s.episodes.length} eps)`)
+            : prevSeasons;
+
+          const addedLangs = nextLangs.filter((l) => !prevLangs.includes(l));
+          const addedQuals = nextQuals.filter((q) => !prevQuals.includes(q));
+          const addedSeasons = nextSeasons.filter((s) => !prevSeasons.includes(s));
+
+          if (addedLangs.length || addedQuals.length || addedSeasons.length) {
+            await saveMapping({
+              tmdbId: existing.tmdbId,
+              title: existing.matchedTitle || card.title,
+              year: existing.matchedYear || card.year || 0,
+              type: existing.type || card.type,
+              provider: 'hdplay4u',
+              keys: {
+                ...existing.keys,
+                languages: nextLangs,
+                qualities: nextQuals,
+                seasons: nextSeasons,
+              },
+              matchedTitle: existing.matchedTitle || card.title,
+              matchedYear: existing.matchedYear || card.year || 0,
+              matchScore: 1,
+              source: existing.source || 'import',
+              status: 'pinned',
+              dubsChecked: nextLangs.length > 0,
+            }).catch(() => {});
+
+            const parts = [];
+            if (addedLangs.length) parts.push(`${addedLangs.join(', ')} audio`);
+            if (addedQuals.length) parts.push(addedQuals.join(', '));
+            if (addedSeasons.length) parts.push(addedSeasons.slice(-2).join(', '));
+            const title = existing.matchedTitle || card.title;
+            const year = existing.matchedYear || card.year || '';
+            notifyEvents.push({
+              kind: 'update',
+              changeNote: `Added: ${parts.join(' · ')}`,
+              epTag: nextSeasons.length ? nextSeasons[nextSeasons.length - 1] : '',
+              item: {
+                title,
+                year: year ? String(year) : '',
+                slug: slugifyTitle(title, year),
+                tmdb_id: Number(existing.tmdbId),
+                content_type: existing.type || card.type || 'movie',
+                languages: nextLangs,
+                qualities: nextQuals,
+              },
+            });
           }
           return;
         }
@@ -1417,6 +1544,36 @@ export async function syncLatestHdplay4u({ pages = 2, warmLimit = 20, force = fa
         });
         stats.pinned += 1;
         if (out?.ok) stats.warmed += 1;
+
+        if (finalTmdb) {
+          const normL = normLangs(languages);
+          const normQ = normQuals(qualities);
+          const prevL = normLangs(existing?.keys?.languages || []);
+          const prevQ = normQuals(existing?.keys?.qualities || []);
+          const isNewPin = !existing || existing.status !== 'pinned';
+          const addedL = normL.filter((l) => !prevL.includes(l));
+          const addedQ = normQ.filter((q) => !prevQ.includes(q));
+
+          if (isNewPin || addedL.length || addedQ.length) {
+            const parts = [];
+            if (!isNewPin && addedL.length) parts.push(`${addedL.join(', ')} audio`);
+            if (!isNewPin && addedQ.length) parts.push(addedQ.join(', '));
+            notifyEvents.push({
+              kind: isNewPin ? 'new' : 'update',
+              changeNote: parts.length ? `Added: ${parts.join(' · ')}` : '',
+              epTag: seasons.length ? seasons[seasons.length - 1] : '',
+              item: {
+                title: finalTitle,
+                year: finalYear ? String(finalYear) : '',
+                slug: slugifyTitle(finalTitle, finalYear),
+                tmdb_id: Number(finalTmdb),
+                content_type: finalType || 'movie',
+                languages: normL,
+                qualities: normQ,
+              },
+            });
+          }
+        }
       };
 
       // Gentle concurrency of 2 to avoid rate-limiting hdplay4u / TMDB
@@ -1436,6 +1593,12 @@ export async function syncLatestHdplay4u({ pages = 2, warmLimit = 20, force = fa
       console.log(
         `📌 HDPlay4u latest sync: found=${stats.found}, newlyPinned=${stats.pinned}, alreadyPinned=${stats.alreadyPinned}, warmed=${stats.warmed}, failed=${stats.failed} (${stats.durationMs}ms)`
       );
+      // Guard against flooding on a completely cold/empty ProviderMapping table
+      const isColdBootstrap = stats.alreadyPinned === 0 && notifyEvents.length > 10;
+      if (notifyEvents.length && !isColdBootstrap && hdplay4uNotifier) {
+        Promise.resolve(hdplay4uNotifier(notifyEvents))
+          .catch((e) => console.warn('   hdplay4uNotifier failed:', e.message));
+      }
       return stats;
     } catch (err) {
       stats.ok = false;

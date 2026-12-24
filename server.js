@@ -52,7 +52,7 @@ import subsRouter from './routes/subsRoutes.js';
 import liveNowRouter from './routes/liveNowRoutes.js';
 import bingrRouter from './routes/bingrRoutes.js';
 import mbHlsRouter from './routes/mbHlsRoutes.js';
-import hdplay4uRouter, { revalidateHdplay4uDoc, syncLatestHdplay4u } from './routes/hdplay4uRoutes.js';
+import hdplay4uRouter, { revalidateHdplay4uDoc, syncLatestHdplay4u, setHdplay4uNotifier } from './routes/hdplay4uRoutes.js';
 import serverOrderRouter from './routes/serverOrderRoutes.js';
 import siteDomainRouter from './routes/siteDomainRoutes.js';
 import anchorServerRouter from './routes/anchorServerRoutes.js';
@@ -4914,6 +4914,7 @@ async function checkWatchHtmlUpdates() {
 
 if (isPrimary && telegramReady) {
   setFreshNotifier((events) => telegramNotifier.announceFreshEvents(events));
+  setHdplay4uNotifier((events) => telegramNotifier.announceFreshEvents(events));
   setTimeout(checkWatchHtmlUpdates, 30_000).unref?.();
   setInterval(checkWatchHtmlUpdates, 5 * 60e3).unref?.();
 }
