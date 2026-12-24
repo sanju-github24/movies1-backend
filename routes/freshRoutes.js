@@ -28,8 +28,28 @@ const source = () => domainOf('tamilmv');
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
 const TMDB = 'https://api.themoviedb.org/3';
 const IMG = 'https://image.tmdb.org/t/p/';
-const EVERY = 60 * 60e3;
+const EVERY = 15 * 60e3;
 const MAX_POSTS = 150;
+
+const QUAL_ORDER = ['480p', '720p', '1080p', '4K'];
+const sortQuals = (arr) => [...new Set(arr)].sort((a, b) => QUAL_ORDER.indexOf(a) - QUAL_ORDER.indexOf(b));
+const qualsOf = (s) => {
+  const low = String(s || '').toLowerCase();
+  const out = [];
+  if (/(?:^|[^0-9a-z])480p(?:$|[^0-9a-z])/.test(low)) out.push('480p');
+  if (/(?:^|[^0-9a-z])720p(?:$|[^0-9a-z])/.test(low)) out.push('720p');
+  if (/(?:^|[^0-9a-z])1080p(?:$|[^0-9a-z])/.test(low)) out.push('1080p');
+  if (/(?:^|[^0-9a-z])(2160p|4k)(?:$|[^0-9a-z])/.test(low)) out.push('4K');
+  return out;
+};
+const epTagOf = (s) => {
+  const txt = String(s || '');
+  const m = txt.match(/(?:^|[-_\s\[])(s\d{1,2}\s*[-_]?e(?:p)?\s*\d{1,3}(?:\s*[-_]\s*e?(?:p)?\s*\d{1,3})?)(?:$|[-_\s\]])/i)
+    || txt.match(/\[([^\]]*\b(?:EP|Episode)\s*0*\d+[^\]]*)\]/i)
+    || txt.match(/(?:^|[-_\s\[])((?:ep|episode)[-_\s]*0*\d{1,3}(?:[-_\s]+\d{1,3})?)(?:$|[-_\s\]])/i);
+  if (!m) return '';
+  return m[1].replace(/[-_]+/g, ' ').replace(/\bADDED\b/gi, '').replace(/\s+/g, ' ').trim().toUpperCase();
+};
 
 const LANGS = { tamil: 'Tamil', telugu: 'Telugu', hindi: 'Hindi', malayalam: 'Malayalam', kannada: 'Kannada',
   eng: 'English', english: 'English', bengali: 'Bengali', marathi: 'Marathi', punjabi: 'Punjabi', gujarati: 'Gujarati' };
@@ -85,7 +105,9 @@ function readPosts(html) {
     const series = /(^|-)s\d{1,3}(-|$)|(^|-)ep?-?\d{1,3}(-|$)|(^|-)season(-|$)|(^|-)day-\d+/.test(rest);
     const langs = [...new Set((rest.match(/tamil|telugu|hindi|malayalam|kannada|english|eng|bengali|marathi|punjabi|gujarati/g) || []).map((l) => LANGS[l]))];
     const print = printOf(rest);
-    const post = { id: Number(id), href: href.replace(/&amp;/g, '&'), name: name.replace(/-/g, ' ').trim(), year: Number(year), series, langs, print, topWeek: inTop(m.index) };
+    const qualities = qualsOf(rest);
+    const epTag = series ? epTagOf(rest) : '';
+    const post = { id: Number(id), href: href.replace(/&amp;/g, '&'), name: name.replace(/-/g, ' ').trim(), year: Number(year), series, langs, print, qualities, epTag, topWeek: inTop(m.index) };
     byId.set(id, post);
     posts.push(post);
     if (posts.length >= MAX_POSTS) break;
@@ -201,6 +223,7 @@ async function readHdhub(pages = 2) {
       posts.push({
         source: 'hdhub', id: Number(d.sort_by_date) || 0, at: (Number(d.sort_by_date) || 0) * 1000,
         name, year: film ? Number(film[2]) : 0, series: !!season, langs,
+        qualities: qualsOf(rest), epTag: season ? epTagOf(rest) : '',
         print: printOf(rest.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')), imdb,
       });
     }
@@ -281,6 +304,7 @@ async function readIndia4movies(pages = 2) {
         source: 'i4m', id: Number(d.id) || 0, at,
         name, year: Number(m[2]), series: !!season,
         langs: [...new Set(words.map((w) => LANGS[w]).filter(Boolean))],
+        qualities: qualsOf(rest), epTag: season ? epTagOf(rest) : '',
         print: printOf(rest.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')), imdb: '',
       });
     }
@@ -315,6 +339,7 @@ async function readIndia4moviesRange(from, to, maxPages = 20) {
         source: 'i4m', id: Number(d.id) || 0, at,
         name, year: Number(m[2]), series: !!season,
         langs: [...new Set(words.map((w) => LANGS[w]).filter(Boolean))],
+        qualities: qualsOf(rest), epTag: season ? epTagOf(rest) : '',
         print: printOf(rest.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')), imdb: '',
       });
     }
@@ -350,6 +375,64 @@ async function readTamilmvRange(maxPages = 10) {
 /* ── 3. The list ──────────────────────────────────────────────────────── */
 const firstSeen = new Map();   // "tv:123" → when this server first saw it, or its newest post
 const newestPost = new Map();  // "tv:123" → the highest topic number seen for it
+const primedSources = new Set(); // sources that have already populated their initial baseline
+const prevSnapshots = new Map(); // "tv:123" → { langs: Set, quals: Set, print, epTags: Set }
+let freshNotifier = null;
+export const setFreshNotifier = (fn) => { freshNotifier = typeof fn === 'function' ? fn : null; };
+
+/**
+ * Diff the freshly scraped batch against `snapshots`, emitting `{ kind, item, changeNote }`
+ * events only for deltas originating from already-primed sources.
+ */
+export function collectFreshDiffEvents(items, snapshots, now = Date.now()) {
+  const events = [];
+  for (const it of items) {
+    const sk = it._snapKey || `${it.content_type}:${it.tmdb_id}`;
+    const prev = snapshots.get(sk);
+    const langs = it.languages || [];
+    const quals = it.qualities || [];
+    const epTags = it._epTags || [];
+    const primed = it._primed || { langs: [], quals: [], epTags: [], print: '' };
+
+    if (!prev) {
+      snapshots.set(sk, {
+        langs: new Set(langs),
+        quals: new Set(quals),
+        print: it.print || '',
+        epTags: new Set(epTags),
+      });
+      if (it._hadPrimedPost && (now - Date.parse(it.first_seen)) <= 24 * 60 * 60e3) {
+        events.push({ kind: 'new', item: it, changeNote: '' });
+      }
+    } else {
+      const addedLangs = primed.langs.filter((l) => !prev.langs.has(l));
+      const addedQuals = primed.quals.filter((q) => !prev.quals.has(q));
+      const addedEps = primed.epTags.filter((e) => !prev.epTags.has(e));
+      const upgradedPrint = (CLEAN_PRINT.test(primed.print) && prev.print && !CLEAN_PRINT.test(prev.print))
+        ? primed.print
+        : '';
+
+      langs.forEach((l) => prev.langs.add(l));
+      quals.forEach((q) => prev.quals.add(q));
+      epTags.forEach((e) => prev.epTags.add(e));
+      if (upgradedPrint || (!prev.print && it.print)) prev.print = it.print;
+
+      if (it._hadPrimedPost && (addedLangs.length || addedQuals.length || addedEps.length || upgradedPrint)) {
+        const parts = [];
+        if (addedLangs.length) parts.push(`${addedLangs.join(', ')} audio`);
+        if (addedQuals.length) parts.push(addedQuals.join(', '));
+        if (upgradedPrint) parts.push(upgradedPrint);
+        if (addedEps.length) parts.push(addedEps.slice(-2).join(', '));
+        events.push({ kind: 'update', item: it, changeNote: `Added: ${parts.join(' · ')}` });
+      }
+    }
+    delete it._snapKey;
+    delete it._hadPrimedPost;
+    delete it._epTags;
+    delete it._primed;
+  }
+  return events;
+}
 let state = { updatedAt: null, items: [], error: null };
 
 /* The current fresh titles (1TamilMV + HDHub4u + India4Movies, TMDB-matched), for other
@@ -406,8 +489,11 @@ async function refresh() {
         newestPost.set(tk, Math.max(p.id, newestPost.get(tk) || 0));
         at = firstSeen.get(tk);
       }
+      const isSrcPrimed = primedSources.has(p.source);
       if (have) {
         have.languages = [...new Set([...have.languages, ...p.langs])];
+        have.qualities = sortQuals([...(have.qualities || []), ...(p.qualities || [])]);
+        if (p.epTag && !have._epTags.includes(p.epTag)) have._epTags.push(p.epTag);
         if (p.href && have.topics.length < 8) have.topics.push(p.href);
         // The best print any of its posts has.
         if ((CLEAN_PRINT.test(p.print) && !CLEAN_PRINT.test(have.print)) || !have.print) have.print = p.print;
@@ -415,11 +501,24 @@ async function refresh() {
         if (!have.sources.includes(p.source)) have.sources.push(p.source);
         if (!have.imdb_id && (p.imdb || t.imdb_id)) have.imdb_id = p.imdb || t.imdb_id;
         if (at > Date.parse(have.first_seen)) have.first_seen = new Date(at).toISOString();
+        if (isSrcPrimed) {
+          have._hadPrimedPost = true;
+          p.langs.forEach((l) => !have._primed.langs.includes(l) && have._primed.langs.push(l));
+          (p.qualities || []).forEach((q) => !have._primed.quals.includes(q) && have._primed.quals.push(q));
+          if (p.epTag && !have._primed.epTags.includes(p.epTag)) have._primed.epTags.push(p.epTag);
+          if ((CLEAN_PRINT.test(p.print) && !CLEAN_PRINT.test(have._primed.print)) || !have._primed.print) have._primed.print = p.print;
+        }
         return;
       }
       const title = t.title || t.name;
       const year = String(t.release_date || t.first_air_date || p.year).slice(0, 4);
       byId.set(key, {
+        _snapKey: key,
+        _hadPrimedPost: isSrcPrimed,
+        _epTags: p.epTag ? [p.epTag] : [],
+        _primed: isSrcPrimed
+          ? { langs: [...p.langs], quals: sortQuals(p.qualities || []), epTags: p.epTag ? [p.epTag] : [], print: p.print || '' }
+          : { langs: [], quals: [], epTags: [], print: '' },
         id: `fresh-${t.media_type}-${t.id}`,
         tmdb_id: t.id,
         content_type: t.media_type,
@@ -434,6 +533,7 @@ async function refresh() {
         genres: [...new Set((t.genre_ids || []).map((g) => names.get(g)).filter(Boolean))],
         original_language: t.original_language || '',
         languages: p.langs,
+        qualities: sortQuals(p.qualities || []),
         print: p.print,
         top_week: !!p.topWeek,
         topics: p.href ? [p.href] : [],
@@ -457,8 +557,19 @@ async function refresh() {
       }));
     }
 
+    // Detect brand-new titles and incremental audio/quality/episode updates
+    // ONLY from sources already primed at startup (never flooding on boot).
+    const events = collectFreshDiffEvents(items, prevSnapshots, now);
+
+    if (tmv.length) primedSources.add('tamilmv');
+    if (hd.length) primedSources.add('hdhub');
+    if (i4m.length) primedSources.add('i4m');
+
     state = { updatedAt: new Date(now).toISOString(), items, error: null };
     console.log(`🆕 Fresh titles: ${items.length} matched from ${tmv.length} 1TamilMV + ${hd.length} HDHub4u + ${i4m.length} India4Movies posts`);
+    if (events.length && freshNotifier) {
+      Promise.resolve(freshNotifier(events)).catch((e) => console.warn('   freshNotifier failed:', e.message));
+    }
     return state;
   })().catch((e) => {
     state = { ...state, error: e.message };

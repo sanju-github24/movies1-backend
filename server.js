@@ -42,7 +42,9 @@ import { resolve as netmirrorResolve } from './controllers/netmirrorController.j
 import { resolve as castleResolve, revalidateCastleDoc, subtitleProxy as castleSubtitle } from './controllers/castleController.js';
 import bollyflixRouter from './routes/bollyflixRoutes.js';
 import hdhubRouter from './routes/hdhubRoutes.js';
-import freshRouter, { freshItems } from './routes/freshRoutes.js';
+import freshRouter, { freshItems, setFreshNotifier } from './routes/freshRoutes.js';
+import { createTelegramNotifier, releaseFacets } from './utils/telegramNotifier.js';
+import { cleanReleaseName } from './utils/titleNames.js';
 import moviboxRouter, { revalidateMovieboxDoc } from './routes/moviboxRoutes.js';
 import india4moviesRouter from './routes/india4moviesRoutes.js';
 import skipRouter from './routes/skipRoutes.js';
@@ -4690,7 +4692,10 @@ app.post('/api/push/broadcast', async (req, res) => {
 
   try {
     const { data } = await supabase
-      .from('watch_html').select('title, poster, download_links').eq('slug', slug).single();
+      .from('watch_html')
+      .select('title, poster, cover_poster, genres, imdb_rating, tmdb_id, content_type, year, download_links, episodes')
+      .eq('slug', slug)
+      .single();
     const name = cleanReleaseName(data?.title || slug);
     const url = `${SITE_ORIGIN}/watch/${encodeURIComponent(slug)}`;
     const dryRun = req.body?.dryRun === true;
@@ -4705,9 +4710,20 @@ app.post('/api/push/broadcast', async (req, res) => {
        run must never be the thing that posts publicly. */
     let telegram = { skipped: 'dry run' };
     if (!dryRun) {
-      telegram = await announceOnTelegram({
-        name, url, poster: data?.poster || '',
-        facets: releaseFacets(data?.download_links, data?.title || ''),
+      const facets = releaseFacets(data?.download_links, data?.title || '', data?.episodes);
+      const isTv = data?.content_type === 'tv' || (Array.isArray(data?.episodes) && data.episodes.length > 0);
+      telegram = await telegramNotifier.announce({
+        name,
+        slug,
+        url,
+        tmdbId: data?.tmdb_id || null,
+        contentType: isTv ? 'tv' : (data?.content_type || 'movie'),
+        year: data?.year || '',
+        poster: data?.poster || '',
+        coverPoster: data?.cover_poster || '',
+        genres: Array.isArray(data?.genres) ? data.genres : [],
+        rating: data?.imdb_rating || '',
+        facets,
       });
       console.log(`📣 telegram "${name}":`, JSON.stringify(telegram));
     }
@@ -4768,81 +4784,131 @@ if (!telegramReady) {
     + `${TELEGRAM_TOKEN ? '' : ' and BOT_TOKEN'}`);
 }
 
-const tgEscape = (t = '') => String(t)
-  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const telegramNotifier = createTelegramNotifier({
+  token: TELEGRAM_TOKEN,
+  channel: TELEGRAM_CHANNEL,
+  tmdbKey: TMDB_KEY,
+  baseTmdbUrl: BASE_URL_TMDB,
+  siteOrigin: SITE_ORIGIN,
+});
 
-async function tg(method, body) {
-  const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_TOKEN}/${method}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ chat_id: TELEGRAM_CHANNEL, ...body }),
-    signal: AbortSignal.timeout(20000),
-  });
-  const out = await res.json().catch(() => ({}));
-  if (!out.ok) throw new Error(out.description || `telegram ${res.status}`);
-  return out.result;
-}
+const watchHtmlSnapshots = new Map();
+let watchHtmlPrimed = false;
 
-/* Resolution, source and audio languages, read out of the download blocks —
-   the same facts the page's own title and description are built from, so a
-   channel post and a search result never describe the same upload differently. */
-function releaseFacets(blocks = [], fallbackName = '') {
-  const labels = [fallbackName];
-  for (const b of blocks || []) {
-    labels.push(b?.quality || '');
-    for (const l of b?.links || []) labels.push(l?.name || l?.path || '');
-  }
-  const text = labels.filter(Boolean).join(' · ');
-  const pick = (order, re) => {
-    const hits = new Set((text.match(re) || []).map((x) => x.replace(/[\s-]/g, '').toLowerCase()));
-    return order.filter((v) => hits.has(v.replace(/[\s-]/g, '').toLowerCase()));
-  };
-  const res = pick(['2160p', '4K', '1080p', '720p', '480p'], /\b(2160p|4K|1080p|720p|480p)\b/gi);
-  const src = pick(['WEB-DL', 'WEBRip', 'BluRay', 'HDRip', 'HDTV', 'PreDVD'],
-    /\b(WEB[\s-]?DL|WEB[\s-]?Rip|BluRay|HDRip|HDTV|PreDVD)\b/gi);
-  const LANGS = [['Tamil', /\b(Tamil|Tam)\b/i], ['Telugu', /\b(Telugu|Tel)\b/i],
-  ['Hindi', /\b(Hindi|Hin)\b/i], ['Malayalam', /\b(Malayalam|Mal)\b/i],
-  ['Kannada', /\b(Kannada|Kan)\b/i], ['English', /\b(English|Eng)\b/i],
-  ['Korean', /\b(Korean|Kor)\b/i]];
-  const episodes = Math.max(0, ...(blocks || []).map((b) => ((b?.links || []).length > 1 ? b.links.length : 0)));
-  return {
-    quality: [res.join(', '), src[0] || ''].filter(Boolean).join(' '),
-    langs: LANGS.filter(([, re]) => re.test(text)).map(([n]) => n),
-    episodes,
-  };
-}
-
-async function announceOnTelegram({ name, url, poster, facets }) {
-  if (!telegramReady) return { skipped: 'telegram is not configured' };
-
-  const lines = [`🎬 <b>${tgEscape(name)}</b>`, ''];
-  if (facets.quality) lines.push(`📺 ${tgEscape(facets.quality)}`);
-  if (facets.langs.length) lines.push(`🔊 ${tgEscape(facets.langs.join(', '))}`);
-  if (facets.episodes > 1) lines.push(`📁 ${facets.episodes} episodes`);
-  lines.push('', `▶️ ${tgEscape(url)}`);
-  const caption = lines.join('\n').slice(0, 1000);   // sendPhoto caption cap is 1024
-
-  const keyboard = { inline_keyboard: [[{ text: '▶ Watch / Download', url }]] };
+async function checkWatchHtmlUpdates() {
+  if (!telegramReady) return;
   try {
-    /* The poster is most of why anyone taps. A photo post that fails — an
-       unreachable image, a format Telegram will not take — must still get the
-       title out, so it falls back to text rather than being lost. */
-    if (poster) {
-      try {
-        await tg('sendPhoto', { photo: poster, caption, parse_mode: 'HTML', reply_markup: keyboard });
-        return { posted: 'photo' };
-      } catch (e) {
-        console.warn('   telegram photo failed, falling back to text:', e.message);
+    const { data: rows, error } = await supabase
+      .from('watch_html')
+      .select('slug, title, poster, cover_poster, genres, imdb_rating, tmdb_id, content_type, year, download_links, episodes, created_at')
+      .order('created_at', { ascending: false })
+      .limit(80);
+    if (error || !Array.isArray(rows)) return;
+
+    const now = Date.now();
+    for (const r of rows) {
+      if (!r?.slug) continue;
+      const facets = releaseFacets(r.download_links, r.title || '', r.episodes);
+      const isTv = r.content_type === 'tv' || (Array.isArray(r.episodes) && r.episodes.length > 0);
+      const ctype = isTv ? 'tv' : (r.content_type || 'movie');
+      const dedupeKey = r.tmdb_id ? `${ctype}:${r.tmdb_id}` : `slug:${r.slug}`;
+      const prev = watchHtmlSnapshots.get(r.slug);
+
+      if (!watchHtmlPrimed) {
+        watchHtmlSnapshots.set(r.slug, {
+          langs: new Set(facets.langs),
+          quals: new Set(facets.qualities),
+          print: facets.print || '',
+          episodes: facets.episodes || 0,
+        });
+        telegramNotifier.seedSnapshot({
+          dedupeKey,
+          langs: facets.langs,
+          qualities: facets.qualities,
+          print: facets.print || '',
+          episodes: facets.episodes || 0,
+        });
+        continue;
+      }
+
+      if (!prev) {
+        watchHtmlSnapshots.set(r.slug, {
+          langs: new Set(facets.langs),
+          quals: new Set(facets.qualities),
+          print: facets.print || '',
+          episodes: facets.episodes || 0,
+        });
+        const ageMs = r.created_at ? (now - Date.parse(r.created_at)) : 0;
+        if (ageMs <= 24 * 60 * 60e3 && (facets.qualities.length || facets.langs.length || facets.episodes > 0)) {
+          const name = cleanReleaseName(r.title || r.slug);
+          const url = `${SITE_ORIGIN}/watch/${encodeURIComponent(r.slug)}`;
+          await telegramNotifier.announce({
+            name,
+            slug: r.slug,
+            url,
+            tmdbId: r.tmdb_id || null,
+            contentType: ctype,
+            year: r.year || '',
+            poster: r.poster || '',
+            coverPoster: r.cover_poster || '',
+            genres: Array.isArray(r.genres) ? r.genres : [],
+            rating: r.imdb_rating || '',
+            facets,
+          });
+        }
+        continue;
+      }
+
+      const addedLangs = facets.langs.filter((l) => !prev.langs.has(l));
+      const addedQuals = facets.qualities.filter((q) => !prev.quals.has(q));
+      const upgradedPrint = (/WEB|BluRay|BDRip|HDRip|HDTV|DVDRip/i.test(facets.print) && prev.print && !/WEB|BluRay|BDRip|HDRip|HDTV|DVDRip/i.test(prev.print))
+        ? facets.print
+        : '';
+      const addedEps = (facets.episodes > prev.episodes) ? `${facets.episodes} eps` : '';
+
+      facets.langs.forEach((l) => prev.langs.add(l));
+      facets.qualities.forEach((q) => prev.quals.add(q));
+      if (upgradedPrint || (!prev.print && facets.print)) prev.print = facets.print;
+      if (facets.episodes > prev.episodes) prev.episodes = facets.episodes;
+
+      if (addedLangs.length || addedQuals.length || upgradedPrint || addedEps) {
+        const parts = [];
+        if (addedLangs.length) parts.push(`${addedLangs.join(', ')} audio`);
+        if (addedQuals.length) parts.push(addedQuals.join(', '));
+        if (upgradedPrint) parts.push(upgradedPrint);
+        if (addedEps) parts.push(addedEps);
+        const name = cleanReleaseName(r.title || r.slug);
+        const url = `${SITE_ORIGIN}/watch/${encodeURIComponent(r.slug)}`;
+        await telegramNotifier.announce({
+          name,
+          slug: r.slug,
+          url,
+          tmdbId: r.tmdb_id || null,
+          contentType: ctype,
+          year: r.year || '',
+          poster: r.poster || '',
+          coverPoster: r.cover_poster || '',
+          genres: Array.isArray(r.genres) ? r.genres : [],
+          rating: r.imdb_rating || '',
+          changeNote: `Added: ${parts.join(' · ')}`,
+          facets,
+        });
       }
     }
-    await tg('sendMessage', {
-      text: caption, parse_mode: 'HTML', reply_markup: keyboard,
-      link_preview_options: { url, prefer_large_media: true },
-    });
-    return { posted: 'text' };
+
+    if (!watchHtmlPrimed) {
+      watchHtmlPrimed = true;
+      console.log(`📺 Telegram watch_html alerts primed (${watchHtmlSnapshots.size} titles)`);
+    }
   } catch (e) {
-    return { failed: e.message };
+    console.warn('   watch_html telegram poll failed:', e.message);
   }
+}
+
+if (isPrimary && telegramReady) {
+  setFreshNotifier((events) => telegramNotifier.announceFreshEvents(events));
+  setTimeout(checkWatchHtmlUpdates, 30_000).unref?.();
+  setInterval(checkWatchHtmlUpdates, 5 * 60e3).unref?.();
 }
 
 /* What address does MX actually see us coming from?
@@ -4907,7 +4973,7 @@ app.get('/api/telegram/channel', async (req, res) => {
       channelLink = `https://t.me/${TELEGRAM_CHANNEL.slice(1)}`;
     } else {
       try {
-        const chat = await tg('getChat', {});
+        const chat = await telegramNotifier.tg('getChat', {});
         channelLink = chat?.username ? `https://t.me/${chat.username}` : '';
       } catch (e) {
         console.warn('   telegram getChat failed:', e.message);
@@ -4919,18 +4985,7 @@ app.get('/api/telegram/channel', async (req, res) => {
   res.json({ enabled: !!channelLink, url: channelLink || undefined });
 });
 
-/* A release name is not a notification. "Kantara (2022) TRUE WEB-DL - [4K...]"
-   on a lock screen is unreadable; the title alone is what someone recognises.
-   Same rule the pages use: cut at the year, keep the name whole. */
-function cleanReleaseName(raw = '') {
-  const s = String(raw).trim();
-  const yr = /\((19|20)\d{2}\)/.exec(s);
-  const tech = /\b(TRUE\s+)?(WEB[\s-]?DL|WEB[\s-]?RIP|HDRip|BluRay|BDRip|HDTC|PreDVD|HDTV|2160p|1080p|720p|480p|4K|HEVC|AVC)\b/i.exec(s);
-  let name = yr ? s.slice(0, yr.index) : (tech ? s.slice(0, tech.index) : s);
-  const season = yr ? (/^\s*[-\s]*S(?:eason)?\s*(\d{1,3})\b/i.exec(s.slice(yr.index + yr[0].length))?.[1] || '') : '';
-  name = name.replace(/[[(][^\])]*$/, '').replace(/\s*[-–—:,]\s*$/, '').replace(/\s{2,}/g, ' ').trim();
-  return `${name || s}${season ? ` Season ${Number(season)}` : ''}${yr ? ` (${yr[0].replace(/[()]/g, '')})` : ''}`;
-}
+/* cleanReleaseName is shared from ./utils/titleNames.js */
 
 /* ─────────────────────────────────────────────────────────────────────
    IndexNow — tell search engines about a page the moment it exists.
@@ -5135,23 +5190,12 @@ async function checkLiveMatches() {
     } catch (e) {
       console.error('❌ live push:', e.message);
     }
-
-    if (telegramReady) {
-      try {
-        await tg('sendMessage', {
-          text: [`🔴 <b>${tgEscape(m.title)}</b> is live now`,
-          m.sub ? tgEscape(m.sub) : '',
-            '', `📺 ${tgEscape(url)}`].filter(Boolean).join('\n'),
-          parse_mode: 'HTML',
-          reply_markup: { inline_keyboard: [[{ text: '▶ Watch now', url }]] },
-        });
-      } catch (e) { console.warn('   telegram live post failed:', e.message); }
-    }
   }
 }
 
-/* Only where push is actually configured, so a local run stays quiet. */
-if (isPrimary && (pushReady || telegramReady)) {
+/* Only where web push is actually configured, so a local run stays quiet.
+   Sports match alerts are no longer sent to Telegram. */
+if (isPrimary && pushReady) {
   setTimeout(checkLiveMatches, 15_000).unref?.();
   setInterval(checkLiveMatches, LIVE_ALERT_MS).unref?.();
 }
