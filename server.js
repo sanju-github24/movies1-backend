@@ -4693,10 +4693,11 @@ app.post('/api/push/broadcast', async (req, res) => {
   try {
     const { data } = await supabase
       .from('watch_html')
-      .select('title, poster, cover_poster, genres, imdb_rating, tmdb_id, content_type, year, download_links, episodes')
+      .select('title, poster, cover_poster, genres, imdb_rating, tmdb_id, content_type, download_links, episodes')
       .eq('slug', slug)
       .single();
     const name = cleanReleaseName(data?.title || slug);
+    const yearMatch = String(data?.title || '').match(/\(((?:19|20)\d{2})\)/)?.[1] || '';
     const url = `${SITE_ORIGIN}/watch/${encodeURIComponent(slug)}`;
     const dryRun = req.body?.dryRun === true;
 
@@ -4718,7 +4719,7 @@ app.post('/api/push/broadcast', async (req, res) => {
         url,
         tmdbId: data?.tmdb_id || null,
         contentType: isTv ? 'tv' : (data?.content_type || 'movie'),
-        year: data?.year || '',
+        year: yearMatch,
         poster: data?.poster || '',
         coverPoster: data?.cover_poster || '',
         genres: Array.isArray(data?.genres) ? data.genres : [],
@@ -4800,10 +4801,14 @@ async function checkWatchHtmlUpdates() {
   try {
     const { data: rows, error } = await supabase
       .from('watch_html')
-      .select('slug, title, poster, cover_poster, genres, imdb_rating, tmdb_id, content_type, year, download_links, episodes, created_at')
+      .select('slug, title, poster, cover_poster, genres, imdb_rating, tmdb_id, content_type, download_links, episodes, created_at')
       .order('created_at', { ascending: false })
       .limit(80);
-    if (error || !Array.isArray(rows)) return;
+    if (error) {
+      console.warn('   watch_html telegram query error:', error.message);
+      return;
+    }
+    if (!Array.isArray(rows)) return;
 
     const now = Date.now();
     for (const r of rows) {
@@ -4841,6 +4846,7 @@ async function checkWatchHtmlUpdates() {
         const ageMs = r.created_at ? (now - Date.parse(r.created_at)) : 0;
         if (ageMs <= 24 * 60 * 60e3 && (facets.qualities.length || facets.langs.length || facets.episodes > 0)) {
           const name = cleanReleaseName(r.title || r.slug);
+          const yearMatch = String(r.title || '').match(/\(((?:19|20)\d{2})\)/)?.[1] || '';
           const url = `${SITE_ORIGIN}/watch/${encodeURIComponent(r.slug)}`;
           await telegramNotifier.announce({
             name,
@@ -4848,7 +4854,7 @@ async function checkWatchHtmlUpdates() {
             url,
             tmdbId: r.tmdb_id || null,
             contentType: ctype,
-            year: r.year || '',
+            year: yearMatch,
             poster: r.poster || '',
             coverPoster: r.cover_poster || '',
             genres: Array.isArray(r.genres) ? r.genres : [],
@@ -4878,6 +4884,7 @@ async function checkWatchHtmlUpdates() {
         if (upgradedPrint) parts.push(upgradedPrint);
         if (addedEps) parts.push(addedEps);
         const name = cleanReleaseName(r.title || r.slug);
+        const yearMatch = String(r.title || '').match(/\(((?:19|20)\d{2})\)/)?.[1] || '';
         const url = `${SITE_ORIGIN}/watch/${encodeURIComponent(r.slug)}`;
         await telegramNotifier.announce({
           name,
@@ -4885,7 +4892,7 @@ async function checkWatchHtmlUpdates() {
           url,
           tmdbId: r.tmdb_id || null,
           contentType: ctype,
-          year: r.year || '',
+          year: yearMatch,
           poster: r.poster || '',
           coverPoster: r.cover_poster || '',
           genres: Array.isArray(r.genres) ? r.genres : [],
