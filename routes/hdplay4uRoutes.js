@@ -70,6 +70,7 @@ class TtlMap {
 const resolveCache = new TtlMap(2000, RESOLVE_TTL_MS);
 const masterCache = new TtlMap(2000, MASTER_TTL_MS);
 const masterRawCache = new TtlMap(1500, 5 * 60_000);
+const vttCache = new TtlMap(500, 30 * 60_000);
 const seriesCache = new TtlMap(1000, 15 * 60_000);
 const tmdbCache = new TtlMap(4000, TMDB_TTL_MS);
 
@@ -502,6 +503,7 @@ export function clearHdplay4uCache() {
   resolveCache.clear();
   masterCache.clear();
   masterRawCache.clear();
+  vttCache.clear();
   seriesCache.clear();
 }
 
@@ -972,8 +974,12 @@ function formatResolveResponse(baseResult, { proxyBase = '', lang = '', quality 
   const allSubs = new Map();
   const servers = [];
 
+  const thumbProxyBase = proxyBase ? proxyBase.replace(/\/master\.m3u8$/, '/proxy') : '';
+
   const streams = (baseResult.streams || []).map((s, idx) => {
     const masterProxyUrl = attachProxy(s.masterUrl, proxyBase);
+    const thumbsVttProxy = attachProxy(s.thumbsVttUrl, thumbProxyBase) || s.thumbsVttUrl || '';
+    const thumbsSpriteProxy = attachProxy(s.thumbsSpriteUrl, thumbProxyBase) || s.thumbsSpriteUrl || '';
     const variants = (s.variants || []).map((v) => ({ ...v, proxyUrl: attachProxy(v.rawUrl, proxyBase) }));
     const audioTracks = (s.audioTracks || []).map((a) => ({ ...a, proxyUrl: attachProxy(a.rawUrl, proxyBase) }));
     const subtitles = (s.subtitles || []).map((sub) => ({ ...sub, proxyUrl: attachProxy(sub.rawUrl, proxyBase) }));
@@ -1012,6 +1018,8 @@ function formatResolveResponse(baseResult, { proxyBase = '', lang = '', quality 
         rawUrl: variantMatch?.rawUrl || s.masterUrl,
         kind: 'hls',
         subtitles,
+        ...(thumbsVttProxy ? { thumbsVttUrl: thumbsVttProxy } : {}),
+        ...(thumbsSpriteProxy ? { thumbsSpriteUrl: thumbsSpriteProxy } : {}),
         referer: `${baseUrl()}/`,
       });
     }
@@ -1025,8 +1033,8 @@ function formatResolveResponse(baseResult, { proxyBase = '', lang = '', quality 
       url: masterProxyUrl || s.masterUrl,
       rawUrl: s.masterUrl,
       referer: `${baseUrl()}/`,
-      thumbsVttUrl: attachProxy(s.thumbsVttUrl, proxyBase) || s.thumbsVttUrl,
-      thumbsSpriteUrl: attachProxy(s.thumbsSpriteUrl, proxyBase) || s.thumbsSpriteUrl,
+      thumbsVttUrl: thumbsVttProxy,
+      thumbsSpriteUrl: thumbsSpriteProxy,
       languages: s.languages,
       qualities,
       audioTracks,
@@ -1652,6 +1660,39 @@ function rewriteHdplay4uM3u8(rawText, finalUrl, req, root) {
   }).join('\n');
 }
 
+function rewriteHdplay4uVtt(rawText, finalUrl, req, root) {
+  const proxy = proxyBaseOf(req).replace(/\/master\.m3u8$/, '/proxy');
+  const workerBase = (process.env.HDPLAY4U_SEGMENT_WORKER || 'https://jtv-proxy.sanjusanjay0444.workers.dev/').trim();
+  const wrapThumb = (u) => {
+    try {
+      const [rawPath, frag] = String(u).split('#');
+      const abs = new URL(rawPath.trim(), finalUrl).href;
+      const proxied = workerBase
+        ? `${workerBase}?url=${encodeURIComponent(abs)}&ref=${encodeURIComponent(`${root}/`)}`
+        : `${proxy}?url=${encodeURIComponent(abs)}`;
+      return frag ? `${proxied}#${frag}` : proxied;
+    } catch { return u; }
+  };
+
+  return rawText.split(/\r?\n/).map((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return line;
+    if (/^(?:WEBVTT\b|NOTE\b|STYLE\b|REGION\b)/i.test(trimmed)) return line;
+    if (/^\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}\s*-->/.test(trimmed)) return line;
+    if (/(?:#xywh=|https?:\/\/|\.(?:jpe?g|png|webp|avif|gif|css|html|js)(?:[?#]|$))/i.test(trimmed)) {
+      return wrapThumb(trimmed);
+    }
+    return line;
+  }).join('\n');
+}
+
+function sniffImageContentType(headBuf, rawCt) {
+  if (headBuf.length >= 3 && headBuf[0] === 0xff && headBuf[1] === 0xd8 && headBuf[2] === 0xff) return 'image/jpeg';
+  if (headBuf.length >= 4 && headBuf[0] === 0x89 && headBuf[1] === 0x50 && headBuf[2] === 0x4e && headBuf[3] === 0x47) return 'image/png';
+  if (headBuf.length >= 12 && headBuf.subarray(0, 4).toString('ascii') === 'RIFF' && headBuf.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  return /^(video|audio|image)\//i.test(rawCt) || rawCt === 'application/octet-stream' ? rawCt : 'application/octet-stream';
+}
+
 // GET /api/hdplay4u/master.m3u8?url=<encoded> (and /playlist.m3u8, /proxy aliases)
 // Injects Referer: https://hdplay4u.tv/ and inspects initial bytes so HLS
 // playlists served under decoy extensions (.jpg, .png, .css, .html, .js) are
@@ -1673,6 +1714,13 @@ router.get(['/proxy', '/master.m3u8', '/playlist.m3u8'], async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Hdplay4u-Cache', 'HIT');
     return res.status(200).send(rewriteHdplay4uM3u8(cachedRaw.rawText, cachedRaw.finalUrl || targetUrl, req, root));
+  }
+  const cachedVtt = vttCache.get(targetUrl);
+  if (cachedVtt?.rawText) {
+    res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=1800');
+    res.setHeader('X-Hdplay4u-Cache', 'HIT');
+    return res.status(200).send(rewriteHdplay4uVtt(cachedVtt.rawText, cachedVtt.finalUrl || targetUrl, req, root));
   }
 
   const upHeaders = {
@@ -1737,10 +1785,25 @@ router.get(['/proxy', '/master.m3u8', '/playlist.m3u8'], async (req, res) => {
     }
 
     const isVtt = prefix.startsWith('WEBVTT');
+    if (isVtt) {
+      const chunks = [headBuf];
+      let total = headBuf.length;
+      while (total < MAX_PLAYLIST_BYTES) {
+        const next = await reader.read();
+        if (next.done || !next.value) break;
+        const b = Buffer.from(next.value);
+        total += b.length;
+        chunks.push(b);
+      }
+      const rawText = Buffer.concat(chunks).toString('utf8');
+      vttCache.set(targetUrl, { rawText, finalUrl });
+      res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=1800');
+      return res.status(200).send(rewriteHdplay4uVtt(rawText, finalUrl, req, root));
+    }
+
     const rawCt = upstream.headers.get('content-type') || '';
-    const ct = isVtt
-      ? 'text/vtt; charset=utf-8'
-      : (/^(video|audio)\//i.test(rawCt) || rawCt === 'application/octet-stream' ? rawCt : 'application/octet-stream');
+    const ct = sniffImageContentType(headBuf, rawCt);
 
     res.setHeader('Content-Type', ct);
     const cl = upstream.headers.get('content-length');
