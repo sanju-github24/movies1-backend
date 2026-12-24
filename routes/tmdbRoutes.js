@@ -1081,4 +1081,362 @@ router.get('/tmdb-person', async (req, res) => {
   }
 });
 
+// ── /upcoming-ott ─────────────────────────────────────────────────────────────
+// GET /api/upcoming-ott
+// Unified chronological schedule of upcoming Indian OTT drops (movies + series
+// episodes mixed together), discovered live from TMDB India release dates,
+// watch providers, and streaming networks with a 2-hour memory cache.
+const OTT_PROVIDER_NAME = {
+  8: 'Netflix',
+  175: 'Netflix',
+  119: 'Prime Video',
+  2100: 'Prime Video',
+  2336: 'JioHotstar',
+  237: 'SonyLIV',
+  232: 'ZEE5',
+  532: 'Aha',
+  309: 'Sun NXT',
+  350: 'Apple TV+',
+  515: 'MX Player',
+  1898: 'MX Player',
+  315: 'Hoichoi',
+  11: 'MUBI',
+};
+
+const OTT_NETWORK_NAME = {
+  213: 'Netflix',
+  1024: 'Prime Video',
+  8036: 'JioHotstar',
+  3919: 'JioHotstar',
+  4008: 'JioHotstar',
+  2532: 'JioHotstar',
+  2739: 'JioHotstar',
+  2646: 'SonyLIV',
+  2590: 'ZEE5',
+  3758: 'Aha',
+  2552: 'Apple TV+',
+  2964: 'MX Player',
+  2139: 'Hoichoi',
+};
+
+const OTT_NOTE_PATTERNS = [
+  [/netflix/i, 'Netflix'],
+  [/prime\s*video|amazon\s*prime/i, 'Prime Video'],
+  [/jio\s*hotstar|hotstar|disney\+|jio\s*cinema/i, 'JioHotstar'],
+  [/sony\s*liv/i, 'SonyLIV'],
+  [/zee\s*5/i, 'ZEE5'],
+  [/\baha\b/i, 'Aha'],
+  [/sun\s*nxt/i, 'Sun NXT'],
+  [/apple\s*tv/i, 'Apple TV+'],
+  [/mx\s*player/i, 'MX Player'],
+  [/hoichoi/i, 'Hoichoi'],
+  [/\bmubi\b/i, 'MUBI'],
+  [/lionsgate/i, 'Lionsgate Play'],
+  [/manorama/i, 'ManoramaMax'],
+  [/etv\s*win/i, 'ETV Win'],
+];
+
+const _matchOttNote = (note = '') => {
+  const raw = String(note || '').trim();
+  if (!raw) return null;
+  for (const [re, name] of OTT_NOTE_PATTERNS) {
+    if (re.test(raw)) return name;
+  }
+  return null;
+};
+
+const _pickLogoUrl = (logos = []) => {
+  if (!Array.isArray(logos) || !logos.length) return null;
+  const pick =
+    logos.find((l) => l.iso_639_1 === 'en') ||
+    logos.find((l) => !l.iso_639_1) ||
+    logos.find((l) => ['hi', 'ta', 'te', 'ml', 'kn'].includes(l.iso_639_1)) ||
+    logos[0];
+  return pick?.file_path ? `${LOGO_BASE_URL}${pick.file_path}` : null;
+};
+
+const _pickTrailerKey = (videos = []) => {
+  const v =
+    videos.find((x) => x.site === 'YouTube' && x.type === 'Trailer') ||
+    videos.find((x) => x.site === 'YouTube' && x.type === 'Teaser');
+  return v?.key || null;
+};
+
+const _mapConcurrently = async (items, concurrency, fn) => {
+  const out = [];
+  for (let i = 0; i < items.length; i += concurrency) {
+    const chunk = items.slice(i, i + concurrency);
+    const res = await Promise.all(chunk.map(fn));
+    for (const r of res) if (r) out.push(r);
+  }
+  return out;
+};
+
+const UPCOMING_OTT_TTL = 2 * 60 * 60 * 1000;
+let _upcomingOttCache = { day: '', at: 0, data: null };
+let _upcomingOttInFlight = null;
+
+async function _buildUpcomingOtt() {
+  const istNow = new Date(Date.now() + 5.5 * 3600e3);
+  const todayIst = istNow.toISOString().slice(0, 10);
+  const endIst = new Date(istNow.getTime() + 35 * 86400e3).toISOString().slice(0, 10);
+
+  const safeDiscover = async (path, params) => {
+    try {
+      const r = await axiosWithRetry({
+        method: 'get',
+        url: `${BASE_URL}${path}`,
+        params: { api_key: TMDB_API_KEY, include_adult: false, sort_by: 'popularity.desc', ...params },
+      });
+      return r.data?.results || [];
+    } catch {
+      return [];
+    }
+  };
+
+  const networkIds = Object.keys(OTT_NETWORK_NAME).join('|');
+  const providerIdsIn = Object.keys(OTT_PROVIDER_NAME).join('|');
+  const [mvP1, mvP2, mvIn, tvP1, tvP2, tvIn] = await Promise.all([
+    safeDiscover('discover/movie', { region: 'IN', with_release_type: '4|6', 'release_date.gte': todayIst, 'release_date.lte': endIst, page: 1 }),
+    safeDiscover('discover/movie', { region: 'IN', with_release_type: '4|6', 'release_date.gte': todayIst, 'release_date.lte': endIst, page: 2 }),
+    safeDiscover('discover/movie', { region: 'IN', with_origin_country: 'IN', with_release_type: '4|6', 'release_date.gte': todayIst, 'release_date.lte': endIst, page: 1 }),
+    safeDiscover('discover/tv', { with_networks: networkIds, 'air_date.gte': todayIst, 'air_date.lte': endIst, page: 1 }),
+    safeDiscover('discover/tv', { with_networks: networkIds, 'air_date.gte': todayIst, 'air_date.lte': endIst, page: 2 }),
+    safeDiscover('discover/tv', { watch_region: 'IN', with_watch_providers: providerIdsIn, with_origin_country: 'IN', 'air_date.gte': todayIst, 'air_date.lte': endIst, page: 1 }),
+  ]);
+
+  const mvMap = new Map();
+  for (const r of [...mvIn, ...mvP1, ...mvP2]) {
+    if (r?.id && !mvMap.has(r.id)) mvMap.set(r.id, r);
+  }
+  const tvMap = new Map();
+  for (const r of [...tvIn, ...tvP1, ...tvP2]) {
+    if (r?.id && !tvMap.has(r.id)) tvMap.set(r.id, r);
+  }
+
+  const mvCandidates = [...mvMap.values()].slice(0, 30);
+  const tvCandidates = [...tvMap.values()].slice(0, 30);
+
+  const movieItems = await _mapConcurrently(mvCandidates, 8, async (cand) => {
+    try {
+      const r = await axiosWithRetry({
+        method: 'get',
+        url: `${BASE_URL}movie/${cand.id}`,
+        params: {
+          api_key: TMDB_API_KEY,
+          append_to_response: 'release_dates,watch/providers,images,videos',
+          include_image_language: IMAGE_LANGS,
+        },
+      });
+      const m = r.data;
+      if (!m || (!m.backdrop_path && !m.poster_path)) return null;
+
+      const inBlock = (m.release_dates?.results || []).find((c) => c.iso_3166_1 === 'IN');
+      const digitalDates = (inBlock?.release_dates || [])
+        .filter((rd) => (rd.type === 4 || rd.type === 6) && rd.release_date)
+        .map((rd) => ({
+          date: String(rd.release_date).slice(0, 10),
+          note: String(rd.note || '').trim(),
+          type: rd.type,
+        }))
+        .filter((rd) => rd.date >= todayIst && rd.date <= endIst)
+        .sort((a, b) => a.date.localeCompare(b.date));
+
+      if (!digitalDates.length) return null;
+
+      const first = digitalDates[0];
+      let platform = null;
+      for (const rd of digitalDates) {
+        platform = _matchOttNote(rd.note);
+        if (platform) break;
+      }
+      if (!platform) {
+        const flatrate = m['watch/providers']?.results?.IN?.flatrate || [];
+        for (const p of flatrate) {
+          if (OTT_PROVIDER_NAME[p.provider_id]) {
+            platform = OTT_PROVIDER_NAME[p.provider_id];
+            break;
+          }
+        }
+      }
+
+      const origCountry = m.production_countries?.map((c) => c.iso_3166_1) || [];
+      const isIndian = origCountry.includes('IN') || ['hi', 'ta', 'te', 'ml', 'kn'].includes(m.original_language);
+      // Require either a confirmed OTT platform, a note, or Indian origin + backdrop.
+      if (!platform && !first.note && (!isIndian || !m.backdrop_path)) return null;
+
+      const title = String(m.title || m.original_title || '').trim();
+      const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || String(m.id);
+      const langCode = m.original_language || 'en';
+      return {
+        id: `ott-movie-${m.id}`,
+        tmdb_id: m.id,
+        slug,
+        title,
+        content_type: 'movie',
+        release_date: first.date,
+        platform: platform || (first.note ? first.note.split(/[,/]/)[0].trim().slice(0, 24) : 'OTT Release'),
+        event_tag: first.type === 6 ? 'TV Premiere' : 'OTT Premiere',
+        subtitle: null,
+        poster_url: m.poster_path ? `${IMAGE_BASE_URL}${m.poster_path}` : null,
+        cover_poster_url: m.backdrop_path
+          ? `https://image.tmdb.org/t/p/w780${m.backdrop_path}`
+          : `${IMAGE_BASE_URL}${m.poster_path}`,
+        title_logo: _pickLogoUrl(m.images?.logos),
+        trailer_key: _pickTrailerKey(m.videos?.results),
+        description: m.overview || '',
+        year: first.date.slice(0, 4),
+        imdb_rating: m.vote_average ? Number(m.vote_average).toFixed(1) : '0.0',
+        original_language: langCode,
+        language_display: LANG_DISPLAY[langCode] || langCode.toUpperCase(),
+        genres: (m.genres || []).map((g) => g.name).filter(Boolean).slice(0, 3),
+        popularity: Number(m.popularity || 0),
+        _isIndian: isIndian,
+      };
+    } catch {
+      return null;
+    }
+  });
+
+  const tvItems = await _mapConcurrently(tvCandidates, 8, async (cand) => {
+    try {
+      const r = await axiosWithRetry({
+        method: 'get',
+        url: `${BASE_URL}tv/${cand.id}`,
+        params: {
+          api_key: TMDB_API_KEY,
+          append_to_response: 'watch/providers,images,videos',
+          include_image_language: IMAGE_LANGS,
+        },
+      });
+      const s = r.data;
+      if (!s || (!s.backdrop_path && !s.poster_path)) return null;
+
+      const nep = s.next_episode_to_air;
+      let releaseDate = null;
+      let seasonNumber = null;
+      let episodeNumber = null;
+      let episodeName = null;
+      let eventTag = 'New Episode';
+
+      if (nep?.air_date && nep.air_date >= todayIst && nep.air_date <= endIst) {
+        releaseDate = nep.air_date;
+        seasonNumber = nep.season_number || 1;
+        episodeNumber = nep.episode_number || 1;
+        episodeName = String(nep.name || '').trim() || null;
+        if (nep.episode_type === 'finale') eventTag = 'Finale';
+        else if (episodeNumber === 1 && seasonNumber === 1) eventTag = 'Series Premiere';
+        else if (episodeNumber === 1) eventTag = 'New Season';
+      } else {
+        const upcomingSeason = (s.seasons || [])
+          .filter((sn) => sn.season_number >= 1 && sn.air_date && sn.air_date >= todayIst && sn.air_date <= endIst)
+          .sort((a, b) => a.air_date.localeCompare(b.air_date))[0];
+        if (!upcomingSeason) return null;
+        releaseDate = upcomingSeason.air_date;
+        seasonNumber = upcomingSeason.season_number;
+        eventTag = seasonNumber === 1 ? 'Series Premiere' : 'New Season';
+      }
+
+      const flatrate = s['watch/providers']?.results?.IN?.flatrate || [];
+      let platform = null;
+      for (const p of flatrate) {
+        if (OTT_PROVIDER_NAME[p.provider_id]) {
+          platform = OTT_PROVIDER_NAME[p.provider_id];
+          break;
+        }
+      }
+      const genreNames = (s.genres || []).map((g) => g.name).filter(Boolean);
+      // Exclude daily broadcast TV serials / talk shows / news bulletins.
+      if (genreNames.some((g) => /\b(Soap|Talk|News)\b/i.test(g))) return null;
+      if (episodeNumber && episodeNumber > 45) return null;
+
+      const primaryNet = s.networks?.[0];
+      const primaryIsOtt = !!(primaryNet && OTT_NETWORK_NAME[primaryNet.id]);
+      const mappedNets = (s.networks || []).map((n) => OTT_NETWORK_NAME[n.id]).filter(Boolean);
+      const isIndian = (s.origin_country || []).includes('IN') || ['hi', 'ta', 'te', 'ml', 'kn'].includes(s.original_language);
+
+      // Require India OTT flatrate OR primary OTT network (never secondary syndication on top of foreign/local TV soaps).
+      if (!primaryIsOtt && !(isIndian && platform)) return null;
+      if (!platform) platform = mappedNets[0] || null;
+      if (!platform) return null;
+
+      // Clean generic TMDB episode titles like "Episode 16" so we only show named titles cleanly.
+      const cleanEpName = episodeName && !/^episode\s+\d+$/i.test(episodeName) ? episodeName : null;
+      const subtitle = episodeNumber
+        ? `S${seasonNumber} · E${episodeNumber}${cleanEpName ? ` · ${cleanEpName}` : ''}`
+        : `Season ${seasonNumber}`;
+
+      const title = String(s.name || s.original_name || '').trim();
+      const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || String(s.id);
+      const langCode = s.original_language || 'en';
+      return {
+        id: `ott-tv-${s.id}`,
+        tmdb_id: s.id,
+        slug,
+        title,
+        content_type: 'tv',
+        release_date: releaseDate,
+        platform,
+        event_tag: eventTag,
+        subtitle,
+        season_number: seasonNumber,
+        episode_number: episodeNumber,
+        poster_url: s.poster_path ? `${IMAGE_BASE_URL}${s.poster_path}` : null,
+        cover_poster_url: s.backdrop_path
+          ? `https://image.tmdb.org/t/p/w780${s.backdrop_path}`
+          : `${IMAGE_BASE_URL}${s.poster_path}`,
+        title_logo: _pickLogoUrl(s.images?.logos),
+        trailer_key: _pickTrailerKey(s.videos?.results),
+        description: s.overview || '',
+        year: releaseDate.slice(0, 4),
+        imdb_rating: s.vote_average ? Number(s.vote_average).toFixed(1) : '0.0',
+        original_language: langCode,
+        language_display: LANG_DISPLAY[langCode] || langCode.toUpperCase(),
+        genres: genreNames.slice(0, 3),
+        popularity: Number(s.popularity || 0),
+        _isIndian: isIndian,
+      };
+    } catch {
+      return null;
+    }
+  });
+
+  const merged = [...movieItems, ...tvItems].sort((a, b) => {
+    const byDate = a.release_date.localeCompare(b.release_date);
+    if (byDate !== 0) return byDate;
+    const score = (x) =>
+      (x.platform && x.platform !== 'OTT Release' ? 1000 : 0) +
+      (x._isIndian ? 200 : 0) +
+      (x.title_logo ? 50 : 0) +
+      Math.min(x.popularity || 0, 500);
+    return score(b) - score(a);
+  });
+
+  return {
+    success: true,
+    todayIst,
+    generatedAt: new Date().toISOString(),
+    items: merged.map(({ _isIndian, ...rest }) => rest),
+  };
+}
+
+router.get('/upcoming-ott', async (req, res) => {
+  const todayIst = new Date(Date.now() + 5.5 * 3600e3).toISOString().slice(0, 10);
+  if (_upcomingOttCache.data && _upcomingOttCache.day === todayIst && Date.now() - _upcomingOttCache.at < UPCOMING_OTT_TTL) {
+    return res.json(_upcomingOttCache.data);
+  }
+  try {
+    if (!_upcomingOttInFlight) {
+      _upcomingOttInFlight = _buildUpcomingOtt().finally(() => { _upcomingOttInFlight = null; });
+    }
+    const payload = await _upcomingOttInFlight;
+    _upcomingOttCache = { day: payload.todayIst, at: Date.now(), data: payload };
+    return res.json(payload);
+  } catch (e) {
+    console.error('upcoming-ott:', e.message);
+    if (_upcomingOttCache.data) return res.json(_upcomingOttCache.data);
+    return res.status(500).json({ success: false, message: 'Failed to load upcoming OTT schedule.' });
+  }
+});
+
 export default router;
