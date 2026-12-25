@@ -1627,6 +1627,39 @@ router.options(['/proxy', '/master.m3u8', '/playlist.m3u8'], (_req, res) => {
   res.status(204).end();
 });
 
+function warmMasterChildren(rawText, finalUrl, root) {
+  if (!rawText || !/#EXT-X-STREAM-INF:/i.test(rawText)) return;
+  const targets = [];
+  const lines = rawText.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (!t) continue;
+    if (t.startsWith('#EXT-X-MEDIA:') && /TYPE=AUDIO/i.test(t) && (/DEFAULT=YES/i.test(t) || /AUTOSELECT=YES/i.test(t))) {
+      const m = /URI="([^"]+)"/.exec(t);
+      if (m?.[1]) targets.push(absolutize(m[1], finalUrl));
+    } else if (t.startsWith('#EXT-X-STREAM-INF:') && lines[i + 1] && !lines[i + 1].trim().startsWith('#')) {
+      targets.push(absolutize(lines[i + 1].trim(), finalUrl));
+    }
+  }
+  const uniqueTargets = [...new Set(targets)].slice(0, 4);
+  for (const childUrl of uniqueTargets) {
+    if (!/^https?:\/\//i.test(childUrl) || masterRawCache.get(childUrl)) continue;
+    fetch(childUrl, {
+      headers: { 'User-Agent': UA, Referer: `${root}/`, Origin: root, Accept: '*/*' },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(8000),
+    })
+      .then(async (r) => {
+        if (!r.ok || /google\.com/i.test(r.url || '')) return;
+        const txt = await r.text();
+        if (txt.trimStart().startsWith('#EXTM3U')) {
+          masterRawCache.set(childUrl, { rawText: txt, finalUrl: r.url || childUrl }, /#EXT-X-ENDLIST/i.test(txt) ? 10 * 60_000 : 2 * 60_000);
+        }
+      })
+      .catch(() => {});
+  }
+}
+
 function rewriteHdplay4uM3u8(rawText, finalUrl, req, root) {
   const proxy = proxyBaseOf(req);
   const workerBase = (process.env.HDPLAY4U_SEGMENT_WORKER || 'https://jtv-proxy.sanjusanjay0444.workers.dev/').trim();
@@ -1710,8 +1743,9 @@ router.get(['/proxy', '/master.m3u8', '/playlist.m3u8'], async (req, res) => {
   // Serve recently parsed master / VOD playlists immediately from L1 memory
   const cachedRaw = masterRawCache.get(targetUrl);
   if (cachedRaw?.rawText) {
+    warmMasterChildren(cachedRaw.rawText, cachedRaw.finalUrl || targetUrl, root);
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cache-Control', /#EXT-X-ENDLIST/i.test(cachedRaw.rawText) ? 'public, max-age=120' : 'no-store');
     res.setHeader('X-Hdplay4u-Cache', 'HIT');
     return res.status(200).send(rewriteHdplay4uM3u8(cachedRaw.rawText, cachedRaw.finalUrl || targetUrl, req, root));
   }
@@ -1775,12 +1809,15 @@ router.get(['/proxy', '/master.m3u8', '/playlist.m3u8'], async (req, res) => {
       }
       const rawText = Buffer.concat(chunks).toString('utf8');
       if (/#EXT-X-(?:STREAM-INF|MEDIA|ENDLIST)/i.test(rawText)) {
-        masterRawCache.set(targetUrl, { rawText, finalUrl }, /#EXT-X-STREAM-INF/i.test(rawText) ? 5 * 60_000 : 2 * 60_000);
+        const isMaster = /#EXT-X-STREAM-INF/i.test(rawText);
+        const ttl = isMaster ? 5 * 60_000 : /#EXT-X-ENDLIST/i.test(rawText) ? 10 * 60_000 : 2 * 60_000;
+        masterRawCache.set(targetUrl, { rawText, finalUrl }, ttl);
+        if (isMaster) warmMasterChildren(rawText, finalUrl, root);
       }
       const rewritten = rewriteHdplay4uM3u8(rawText, finalUrl, req, root);
 
       res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Cache-Control', /#EXT-X-ENDLIST/i.test(rawText) ? 'public, max-age=120' : 'no-store');
       return res.status(200).send(rewritten);
     }
 
