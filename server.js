@@ -44,6 +44,7 @@ import hdhubRouter from './routes/hdhubRoutes.js';
 import freshRouter, { freshItems, setFreshNotifier } from './routes/freshRoutes.js';
 import { createNotificationsModule } from './routes/notificationsRoutes.js';
 import { cleanReleaseName } from './utils/titleNames.js';
+import { gzipResponseMiddleware, securityHeadersMiddleware } from './utils/httpHardening.js';
 import moviboxRouter, { revalidateMovieboxDoc } from './routes/moviboxRoutes.js';
 import india4moviesRouter from './routes/india4moviesRoutes.js';
 import skipRouter from './routes/skipRoutes.js';
@@ -129,6 +130,10 @@ app.use((req, res, next) => {
   res.sendStatus = (code) => sendStatus(swap(code));
   next();
 });
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+app.use(securityHeadersMiddleware);
+app.use(gzipResponseMiddleware);
 const port = process.env.PORT || 4000;
 
 await connectDBs();

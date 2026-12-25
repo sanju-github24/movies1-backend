@@ -11,18 +11,21 @@ import {
 } from '../controllers/googleAuthController.js';
 import userAuth from '../middleware/userAuth.js';
 import { getUserData } from '../controllers/userController.js';
+import { rateLimitByIp } from '../utils/httpHardening.js';
 
+const authLoginLimiter = rateLimitByIp({ windowMs: 10 * 60 * 1000, max: 20 });
+const authTightLimiter = rateLimitByIp({ windowMs: 15 * 60 * 1000, max: 10 });
 
 const authRouter = express.Router();
 
-authRouter.post('/register', register);
-authRouter.post('/login', login);
+authRouter.post('/register', authTightLimiter, register);
+authRouter.post('/login', authLoginLimiter, login);
 authRouter.post('/logout', logout);
 authRouter.post('/send-verify-otp',userAuth,sendVerifyOtp);
 authRouter.post('/verify-account',userAuth,verifyEmail);
 authRouter.get('/is-auth',userAuth,isAuthenticated);
-authRouter.post('/send-reset-otp',sendResetOtp);
-authRouter.post('/reset-password',resetPassword);
+authRouter.post('/send-reset-otp', authTightLimiter, sendResetOtp);
+authRouter.post('/reset-password', authTightLimiter, resetPassword);
 authRouter.get('/get-user', userAuth, getUserData);
 authRouter.get('/google', startGoogleAuth);
 authRouter.get('/google/callback', googleAuthCallback);

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import zlib from 'node:zlib';
 import {
   buildTelegramCaption,
   createTelegramNotifier,
@@ -8,6 +9,11 @@ import {
 } from '../utils/telegramNotifier.js';
 import { collectFreshDiffEvents } from '../routes/freshRoutes.js';
 import { processWatchHtmlRows } from '../routes/notificationsRoutes.js';
+import {
+  gzipResponseMiddleware,
+  rateLimitByIp,
+  securityHeadersMiddleware,
+} from '../utils/httpHardening.js';
 
 test('formatRuntime formats minutes concisely', () => {
   assert.equal(formatRuntime(119), '1h 59m');
@@ -196,4 +202,68 @@ test('processWatchHtmlRows detects newly uploaded episodes & audio incrementally
   });
   assert.equal(p1.length, 1);
   assert.equal(p1[0].changeNote, 'Added: Tamil audio · 1080p · 2 eps');
+});
+
+test('rateLimitByIp allows requests up to max and returns 429 afterwards', () => {
+  const mw = rateLimitByIp({ windowMs: 60_000, max: 2 });
+  const call = (ip) => {
+    let statusCode = 200;
+    let jsonBody = null;
+    let nextCalled = false;
+    const headers = {};
+    const req = { headers: { 'x-forwarded-for': ip } };
+    const res = {
+      setHeader(k, v) { headers[k] = v; },
+      status(code) { statusCode = code; return res; },
+      json(body) { jsonBody = body; return res; },
+    };
+    mw(req, res, () => { nextCalled = true; });
+    return { statusCode, jsonBody, nextCalled, headers };
+  };
+
+  assert.equal(call('1.2.3.4').nextCalled, true);
+  assert.equal(call('1.2.3.4').nextCalled, true);
+  const blocked = call('1.2.3.4');
+  assert.equal(blocked.nextCalled, false);
+  assert.equal(blocked.statusCode, 429);
+  assert.equal(blocked.jsonBody.success, false);
+  assert.equal(call('5.6.7.8').nextCalled, true);
+});
+
+test('securityHeadersMiddleware sets nosniff and referrer policy headers', () => {
+  const headers = {};
+  let nextCalled = false;
+  securityHeadersMiddleware({}, { setHeader: (k, v) => { headers[k] = v; } }, () => { nextCalled = true; });
+  assert.equal(nextCalled, true);
+  assert.equal(headers['X-Content-Type-Options'], 'nosniff');
+  assert.equal(headers['Referrer-Policy'], 'strict-origin-when-cross-origin');
+});
+
+test('gzipResponseMiddleware gzips >1KB JSON responses and passes small ones untouched', () => {
+  const runJson = (payload) => {
+    let sent = null;
+    const headers = {};
+    const res = {
+      headersSent: false,
+      setHeader(k, v) { headers[k] = v; },
+      getHeader(k) { return headers[k]; },
+      removeHeader(k) { delete headers[k]; },
+      send(b) { sent = { via: 'send', b }; return res; },
+      json(b) { sent = { via: 'json', b }; return res; },
+    };
+    gzipResponseMiddleware({ headers: { 'accept-encoding': 'gzip, br' } }, res, () => {});
+    res.json(payload);
+    return { sent, headers };
+  };
+
+  const small = runJson({ ok: true });
+  assert.equal(small.sent.via, 'json');
+  assert.equal(small.headers['Content-Encoding'], undefined);
+
+  const bigData = { items: Array.from({ length: 80 }, (_, i) => ({ id: i, title: `Movie Title ${i}` })) };
+  const big = runJson(bigData);
+  assert.equal(big.headers['Content-Encoding'], 'gzip');
+  assert.equal(big.sent.via, 'send');
+  const decoded = JSON.parse(zlib.gunzipSync(big.sent.b).toString('utf8'));
+  assert.equal(decoded.items.length, 80);
 });
