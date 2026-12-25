@@ -33,6 +33,30 @@ const router = express.Router();
 const BASE_URL = process.env.SAAVN_BASE_URL || 'https://www.jiosaavn.com/api.php';
 const REQUEST_TIMEOUT = 10_000;
 
+// Bounded in-memory cache so chart playlists & repeat track lookups answer rapidly.
+const responseCache = new Map();
+const MAX_CACHE_ENTRIES = 500;
+function getCached(key, ttlMs) {
+    const hit = responseCache.get(key);
+    if (!hit) return null;
+    if (Date.now() - hit.at > ttlMs) {
+        responseCache.delete(key);
+        return null;
+    }
+    responseCache.delete(key);
+    responseCache.set(key, hit);
+    return hit.value;
+}
+function setCached(key, value) {
+    if (!value) return value;
+    if (responseCache.has(key)) responseCache.delete(key);
+    while (responseCache.size >= MAX_CACHE_ENTRIES) {
+        responseCache.delete(responseCache.keys().next().value);
+    }
+    responseCache.set(key, { value, at: Date.now() });
+    return value;
+}
+
 // api.php serves a trimmed web-player response to browser user-agents —
 // autocomplete drops from 5 songs to 3 — so the API calls go out as a plain
 // client, the way upstream's `requests` does. Only the HTML page fetches (used
@@ -140,13 +164,16 @@ export async function formatSongData(data, includeLyrics = false, trustHasLyrics
 }
 
 export async function getSong(songId, includeLyrics = false) {
+    const ck = `song:${songId}:${includeLyrics ? 1 : 0}`;
+    const hit = getCached(ck, 15 * 60_000);
+    if (hit) return hit;
     const data = await saavnGet({ __call: 'song.getDetails', cc: 'in', pids: songId });
     // song.getDetails keys the response by the pid, but has answered with a
     // {songs:[…]} envelope in the past — accept either.
     const raw = data?.[songId] || (Array.isArray(data?.songs) ? data.songs[0] : null);
     if (!raw) return null;
     // One song, so ask for the lyrics rather than believing the flag.
-    return formatSongData(raw, includeLyrics, false);
+    return setCached(ck, await formatSongData(raw, includeLyrics, false));
 }
 
 async function autocomplete(query) {
@@ -219,22 +246,28 @@ export async function searchAll(query) {
 }
 
 export async function getAlbum(albumId, includeLyrics = false) {
+    const ck = `album:${albumId}:${includeLyrics ? 1 : 0}`;
+    const hit = getCached(ck, 15 * 60_000);
+    if (hit) return hit;
     const album = await saavnGet({ __call: 'content.getAlbumDetails', cc: 'in', albumid: albumId });
     if (!album || !album.songs) return null;
     album.image = upscaleImage(album.image);
     album.name = formatString(album.name);
     album.primary_artists = formatString(album.primary_artists);
     for (const song of album.songs) await formatSongData(song, includeLyrics);
-    return album;
+    return setCached(ck, album);
 }
 
 export async function getPlaylist(listId, includeLyrics = false) {
+    const ck = `playlist:${listId}:${includeLyrics ? 1 : 0}`;
+    const hit = getCached(ck, 10 * 60_000);
+    if (hit) return hit;
     const playlist = await saavnGet({ __call: 'playlist.getDetails', cc: 'in', listid: listId });
     if (!playlist || !playlist.songs) return null;
     playlist.firstname = formatString(playlist.firstname);
     playlist.listname = formatString(playlist.listname);
     for (const song of playlist.songs) await formatSongData(song, includeLyrics);
-    return playlist;
+    return setCached(ck, playlist);
 }
 
 // ── Paged search and song radio (api_version 4) ─────────────────────────

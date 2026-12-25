@@ -15,6 +15,14 @@ import {
   securityHeadersMiddleware,
 } from '../utils/httpHardening.js';
 import analyticsRouter from '../routes/analyticsRoutes.js';
+import {
+  parseByteRange,
+  planChunkWindow,
+  parseContentRange,
+  MusicChunkCache,
+  FIRST_MUSIC_CHUNK_BYTES,
+  NEXT_MUSIC_CHUNK_BYTES,
+} from '../utils/musicStreamCache.js';
 
 test('formatRuntime formats minutes concisely', () => {
   assert.equal(formatRuntime(119), '1h 59m');
@@ -280,4 +288,39 @@ test('analyticsRouter exposes collect and admin live/watch/sessions endpoints', 
   for (const expected of ['/collect', '/summary', '/live', '/sessions', '/watch', '/watch/title']) {
     assert.ok(paths.includes(expected), `expected route ${expected}`);
   }
+});
+
+test('musicStreamCache plans bounded 206 byte-range windows for open-ended and explicit requests', () => {
+  assert.deepEqual(parseByteRange('bytes=0-'), { start: 0, end: null, openEnded: true });
+  assert.deepEqual(parseByteRange('bytes=1024-2047'), { start: 1024, end: 2047, openEnded: false });
+  assert.equal(parseByteRange('bytes=500-100'), null);
+  assert.equal(parseByteRange('bytes=0-10, 20-30'), null);
+
+  assert.deepEqual(planChunkWindow(parseByteRange('bytes=0-')), {
+    start: 0,
+    end: FIRST_MUSIC_CHUNK_BYTES - 1,
+  });
+  assert.deepEqual(planChunkWindow(parseByteRange('bytes=196608-')), {
+    start: 196608,
+    end: 196608 + NEXT_MUSIC_CHUNK_BYTES - 1,
+  });
+  assert.deepEqual(planChunkWindow(parseByteRange('bytes=0-1')), { start: 0, end: 1 });
+  assert.deepEqual(parseContentRange('bytes 0-196607/5432100'), {
+    start: 0,
+    end: 196607,
+    total: 5432100,
+  });
+});
+
+test('MusicChunkCache stores chunks, enforces maxBytes LRU eviction, and respects TTL', () => {
+  const cache = new MusicChunkCache({ maxBytes: 12, ttlMs: 1000, maxEntryBytes: 10 });
+  cache.set('u1', 0, 5, { buffer: Buffer.alloc(6, 1), total: 100 }, 100);
+  cache.set('u1', 6, 11, { buffer: Buffer.alloc(6, 2), total: 100 }, 110);
+  // Accessing first key promotes it so adding a 3rd entry evicts key (6-11).
+  assert.ok(cache.get('u1', 0, 5, 120));
+  cache.set('u2', 0, 5, { buffer: Buffer.alloc(6, 3), total: 50 }, 130);
+  assert.ok(cache.get('u1', 0, 5, 140));
+  assert.equal(cache.get('u1', 6, 11, 140), null);
+  // TTL expiry check
+  assert.equal(cache.get('u1', 0, 5, 2000), null);
 });

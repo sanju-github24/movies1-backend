@@ -31,6 +31,14 @@ import tmdbRouter, { TMDB_API_KEY } from './routes/tmdbRoutes.js';
 import geminiRoutes from './routes/geminiRoutes.js';
 import autofillRouter from './routes/autofill.js';
 import saavnRouter, { searchSongs } from './routes/saavnRoutes.js';
+import {
+  parseByteRange,
+  planChunkWindow,
+  parseContentRange,
+  MusicChunkCache,
+  FIRST_MUSIC_CHUNK_BYTES,
+  NEXT_MUSIC_CHUNK_BYTES,
+} from './utils/musicStreamCache.js';
 import radioRouter from './routes/radioRoutes.js';
 import xhRouter from './routes/xhRoutes.js';
 import phRouter from './routes/phRoutes.js';
@@ -3423,8 +3431,100 @@ function attachmentName(raw) {
   return cleaned || 'track.m4a';
 }
 
-// Range-aware byte passthrough — used for segments and for whole audio files.
+const musicChunkCache = new MusicChunkCache();
+
+async function fetchMusicChunk(url, start, end) {
+  const cached = musicChunkCache.get(url, start, end);
+  if (cached) return { ...cached, cacheHit: true };
+
+  const flightKey = `${url}::${start}-${end}`;
+  let pending = musicChunkCache.inFlight.get(flightKey);
+  if (!pending) {
+    pending = (async () => {
+      const r = await fetch(url, {
+        headers: { ...MUSIC_PROXY_HEADERS, Range: `bytes=${start}-${end}` },
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (r.status !== 206) {
+        return { passthrough: true, response: r };
+      }
+      const ab = await r.arrayBuffer();
+      const buffer = Buffer.from(ab);
+      const parsedCr = parseContentRange(r.headers.get('content-range'));
+      const total = parsedCr?.total ?? null;
+      const actualEnd = parsedCr?.end ?? (start + Math.max(0, buffer.length - 1));
+      const contentType = r.headers.get('content-type') || 'audio/mp4';
+      const entry = { buffer, contentType, total, actualEnd };
+      musicChunkCache.set(url, start, end, entry);
+      return { ...entry, cacheHit: false };
+    })().finally(() => {
+      musicChunkCache.inFlight.delete(flightKey);
+    });
+    musicChunkCache.inFlight.set(flightKey, pending);
+  }
+  return pending;
+}
+
+function prewarmNextMusicChunk(url, nextStart, total) {
+  if (!Number.isSafeInteger(nextStart) || nextStart < 0) return;
+  if (Number.isSafeInteger(total) && nextStart >= total) return;
+  const maxEnd = Number.isSafeInteger(total)
+    ? Math.min(total - 1, nextStart + NEXT_MUSIC_CHUNK_BYTES - 1)
+    : nextStart + NEXT_MUSIC_CHUNK_BYTES - 1;
+  if (maxEnd < nextStart) return;
+  if (musicChunkCache.get(url, nextStart, maxEnd)) return;
+  fetchMusicChunk(url, nextStart, maxEnd).catch(() => {});
+}
+
+// Range-aware chunked byte passthrough — serves audio tracks in small
+// cacheable HTTP 206 parts (192 KB initial head, 256 KB subsequent chunks)
+// while keeping full streaming intact for ?download= or non-Range requests.
 async function proxyPassthrough(url, req, res) {
+  const reqRange = !req.query.download ? parseByteRange(req.headers.range) : null;
+  const window = reqRange ? planChunkWindow(reqRange) : null;
+
+  if (window) {
+    try {
+      const chunk = await fetchMusicChunk(url, window.start, window.end);
+      if (chunk?.passthrough) {
+        const r = chunk.response;
+        res.status(r.status);
+        res.set('Access-Control-Allow-Origin', '*');
+        for (const h of ['content-type', 'content-range', 'accept-ranges']) {
+          const v = r.headers.get(h);
+          if (v) res.set(h, v);
+        }
+        if (!r.headers.get('content-encoding')) {
+          const cl = r.headers.get('content-length');
+          if (cl) res.set('Content-Length', cl);
+        }
+        if (!r.headers.get('accept-ranges')) res.set('Accept-Ranges', 'bytes');
+        res.set('Cache-Control', 'no-store');
+        if (!r.body) return res.end();
+        return pipeBody(r.body, res);
+      }
+      if (chunk?.buffer) {
+        res.status(206);
+        res.set('Access-Control-Allow-Origin', '*');
+        res.set('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges, X-Music-Cache');
+        res.set('Content-Type', chunk.contentType || 'audio/mp4');
+        res.set('Accept-Ranges', 'bytes');
+        res.set('Content-Length', String(chunk.buffer.length));
+        res.set('Content-Range', `bytes ${window.start}-${chunk.actualEnd}/${chunk.total ?? '*'}`);
+        res.set('Cache-Control', 'public, max-age=300');
+        res.set('X-Music-Cache', chunk.cacheHit ? 'HIT' : 'MISS');
+        res.end(chunk.buffer);
+        // Silently stage the next little part in backend RAM for instant sequential playback.
+        if (window.end - window.start + 1 >= 4096) {
+          prewarmNextMusicChunk(url, chunk.actualEnd + 1, chunk.total);
+        }
+        return;
+      }
+    } catch (_) {
+      // Fall through cleanly to direct upstream passthrough below
+    }
+  }
+
   const headers = { ...MUSIC_PROXY_HEADERS };
   if (req.headers.range) headers['Range'] = req.headers.range;
   const r = await fetch(url, { headers });
@@ -3451,6 +3551,27 @@ async function proxyPassthrough(url, req, res) {
   if (!r.body) return res.end();
   return pipeBody(r.body, res);
 }
+
+// Pre-warm just the opening audio chunk (192 KB) before playback starts.
+app.get('/api/music/warm', async (req, res) => {
+  const url = req.query.url;
+  if (!url || !musicProxyAllowed(url) || /\.m3u8(\?|$)/i.test(url)) {
+    return res.status(400).json({ ok: false, message: 'Invalid or non-audio url' });
+  }
+  try {
+    const chunk = await fetchMusicChunk(url, 0, FIRST_MUSIC_CHUNK_BYTES - 1);
+    res.set('Access-Control-Allow-Origin', '*');
+    res.set('Cache-Control', 'public, max-age=180');
+    return res.json({
+      ok: true,
+      cached: Boolean(chunk?.cacheHit),
+      bytes: chunk?.buffer?.length || 0,
+      total: chunk?.total ?? null,
+    });
+  } catch (e) {
+    return res.status(502).json({ ok: false, message: e.message });
+  }
+});
 
 // Only allow proxying JioSaavn's own hosts — never an open relay. Exact host or
 // subdomain only; a substring test would also match an attacker-controlled host
