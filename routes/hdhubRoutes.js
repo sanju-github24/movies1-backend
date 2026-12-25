@@ -61,11 +61,11 @@ const remember = async (key, ttl, make) => {
     return value;
 };
 
-async function get(url, as = 'text', timeoutMs = 8000) {
+async function get(url, as = 'text') {
     const res = await fetch(url, {
         headers: { 'User-Agent': UA, Accept: as === 'json' ? 'application/json' : 'text/html', Referer: `${baseNow()}/` },
         redirect: 'follow',
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(15000),
     });
     if (!res.ok) throw new Error(`${new URL(url).host} answered ${res.status}`);
     return as === 'json' ? res.json() : res.text();
@@ -174,10 +174,10 @@ async function postFiles(url) {
         found.push({ label: label.replace(/\|?\s*watch\s*$/i, '').trim(), href, episode });
     });
 
-    // Higher batch concurrency keeps cold post-resolution well under ~3s.
+    // A few at a time: each wait page is two requests to resolve.
     const files = [];
-    for (let i = 0; i < found.length; i += 8) {
-        const batch = await Promise.all(found.slice(i, i + 8).map(async ({ label, href, episode }) => {
+    for (let i = 0; i < found.length; i += 4) {
+        const batch = await Promise.all(found.slice(i, i + 4).map(async ({ label, href, episode }) => {
             const link = await direct(href);
             const q = (label.match(/\b(480|540|720|1080|2160)p\b/i) || [])[0] || (/\b4k\b/i.test(label) ? '2160p' : '');
             return {
@@ -245,15 +245,15 @@ async function hubcloudPage(link) {
 async function finalUrl(name, url) {
     try {
         if (/10\s*gbps/i.test(name)) {
-            const res = await fetch(url, { headers: { 'User-Agent': UA }, redirect: 'follow', signal: AbortSignal.timeout(3500) });
+            const res = await fetch(url, { headers: { 'User-Agent': UA }, redirect: 'follow', signal: AbortSignal.timeout(15000) });
             res.body?.cancel();
             const link = new URL(res.url).searchParams.get('link');
             return link && /^https:/.test(link) ? link : url;
         }
         const pd = url.match(/pixeldrain\.[a-z]+\/(?:u|api\/file)\/([A-Za-z0-9]+)/);
         if (pd) {
-            // Its mirror is often gone already; check quickly without stalling fast R2 mirrors.
-            const info = await fetch(`https://pixeldrain.dev/api/file/${pd[1]}/info`, { signal: AbortSignal.timeout(3500) }).then((r) => r.json()).catch(() => null);
+            // Its mirror is often gone already; then it is left out.
+            const info = await fetch(`https://pixeldrain.dev/api/file/${pd[1]}/info`, { signal: AbortSignal.timeout(10000) }).then((r) => r.json()).catch(() => null);
             return info?.success === false ? '' : `https://pixeldrain.dev/api/file/${pd[1]}?download`;
         }
     } catch (e) {
@@ -312,11 +312,10 @@ export async function hdhubServers(link) {
        Buzz             403
    So by name first, host second; Google only when nothing else has it. */
 const PLAY_ORDER = [
-    (s) => /fsl\s*v[23]/i.test(s.name),
-    (s) => /cloudflarestorage\.com|r2\.dev/i.test(hostName(s.url)) && !/^fsl\b/i.test(s.name),
+    (s) => /fsl\s*v2/i.test(s.name),
+    (s) => /^fsl\b/i.test(s.name) || /cloudflarestorage\.com|r2\.dev/i.test(hostName(s.url)),
     (s) => /pixeldrain\./i.test(hostName(s.url)),
     (s) => /direct/i.test(s.name),
-    (s) => /^fsl\b/i.test(s.name),
     (s) => /googleusercontent\.com/i.test(hostName(s.url)),
 ];
 /* The server to stream from, of a file's servers; null when none will do.
@@ -327,55 +326,12 @@ export function playableServer(servers = []) {
     const usable = servers.filter((s) => !/buzz|fuckingfast|amazonserver\.workers\.dev/i.test(`${s.name} ${hostName(s.url)}`));
     return PLAY_ORDER.map((ok) => usable.find(ok)).find(Boolean) || null;
 }
-
-export function orderedPlayableServers(servers = []) {
-    const usable = servers.filter((s) => !/buzz|fuckingfast|amazonserver\.workers\.dev/i.test(`${s.name} ${hostName(s.url)}`));
-    const seen = new Set();
-    const ranked = [];
-    for (const ok of PLAY_ORDER) {
-        for (const s of usable) {
-            if (s?.url && !seen.has(s.url) && ok(s)) { seen.add(s.url); ranked.push(s); }
-        }
-    }
-    return ranked;
-}
-
-// Quickly verify candidate servers respond fast with valid media bytes before redirecting /play,
-// so slow/throttled mirrors are skipped automatically in <1.8s.
-async function pickFastestPlayableServer(link, servers = []) {
-    const candidates = orderedPlayableServers(servers);
-    if (candidates.length <= 1) return candidates[0] || null;
-    return remember(`fast:${link}`, 10 * 60e3, async () => {
-        const top = candidates.slice(0, 3);
-        const probes = await Promise.all(top.map(async (srv, idx) => {
-            const t0 = Date.now();
-            try {
-                const r = await fetch(srv.url, {
-                    headers: { 'User-Agent': UA, Range: 'bytes=0-65535' },
-                    redirect: 'follow',
-                    signal: AbortSignal.timeout(1800),
-                });
-                r.body?.cancel().catch(() => {});
-                if (!r.ok && r.status !== 206) return { srv, idx, ok: false, ms: 99999 };
-                return { srv, idx, ok: true, ms: Date.now() - t0 };
-            } catch {
-                return { srv, idx, ok: false, ms: 99999 };
-            }
-        }));
-        const healthy = probes.filter((p) => p.ok);
-        if (!healthy.length) return top[0];
-        // Prefer top ranked mirror when latency is within 500ms, otherwise pick fastest responding server.
-        healthy.sort((a, b) => (Math.abs(a.ms - b.ms) <= 500 ? a.idx - b.idx : a.ms - b.ms));
-        return healthy[0].srv;
-    });
-}
-
 router.get('/play', async (req, res) => {
     const link = clean(req.query.link);
     if (!/^https:/.test(link) || !FILE_HOSTS.test(hostName(link))) return res.status(400).json({ error: 'Not a HubDrive, HubCloud or HubCDN link' });
     try {
         const { servers } = await hdhubServers(link);
-        const pick = await pickFastestPlayableServer(link, servers);
+        const pick = playableServer(servers);
         if (!pick) return res.status(404).json({ error: 'No server has this file right now' });
         res.set('Cache-Control', 'no-store');
         res.redirect(302, pick.url);
