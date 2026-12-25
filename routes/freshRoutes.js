@@ -19,6 +19,7 @@ import { TMDB_API_KEY, fetchImdbRating } from './tmdbRoutes.js';
 import { currentBase as hdhubBase } from './hdhubRoutes.js';
 import { domainOf, domainEvents } from '../utils/siteDomains.js';
 import { requireAdmin } from './serverOrderRoutes.js';
+import { createMongoAnnouncementStore } from '../utils/telegramNotifier.js';
 
 const router = express.Router();
 
@@ -377,6 +378,24 @@ const firstSeen = new Map();   // "tv:123" → when this server first saw it, or
 const newestPost = new Map();  // "tv:123" → the highest topic number seen for it
 const primedSources = new Set(); // sources that have already populated their initial baseline
 const prevSnapshots = new Map(); // "tv:123" → { langs: Set, quals: Set, print, epTags: Set }
+const freshStore = createMongoAnnouncementStore('fresh:');
+let freshHydrated = false;
+async function hydrateFreshSnapshots() {
+  if (freshHydrated) return;
+  const docs = await freshStore.loadAll(1200).catch(() => []);
+  if (!docs.length) return;
+  freshHydrated = true;
+  for (const d of docs) {
+    const sk = String(d.key || '').replace(/^fresh:/, '');
+    if (!sk || prevSnapshots.has(sk)) continue;
+    prevSnapshots.set(sk, {
+      langs: new Set(d.langs || []),
+      quals: new Set(d.quals || []),
+      print: d.print || '',
+      epTags: new Set(d.epTags || []),
+    });
+  }
+}
 let freshNotifier = null;
 export const setFreshNotifier = (fn) => { freshNotifier = typeof fn === 'function' ? fn : null; };
 
@@ -384,7 +403,7 @@ export const setFreshNotifier = (fn) => { freshNotifier = typeof fn === 'functio
  * Diff the freshly scraped batch against `snapshots`, emitting `{ kind, item, changeNote }`
  * events only for deltas originating from already-primed sources.
  */
-export function collectFreshDiffEvents(items, snapshots, now = Date.now()) {
+export function collectFreshDiffEvents(items, snapshots, now = Date.now(), persistStore = null) {
   const events = [];
   for (const it of items) {
     const sk = it._snapKey || `${it.content_type}:${it.tmdb_id}`;
@@ -395,12 +414,14 @@ export function collectFreshDiffEvents(items, snapshots, now = Date.now()) {
     const primed = it._primed || { langs: [], quals: [], epTags: [], print: '' };
 
     if (!prev) {
-      snapshots.set(sk, {
+      const snap = {
         langs: new Set(langs),
         quals: new Set(quals),
         print: it.print || '',
         epTags: new Set(epTags),
-      });
+      };
+      snapshots.set(sk, snap);
+      persistStore?.save?.(sk, snap);
       if (it._hadPrimedPost && (now - Date.parse(it.first_seen)) <= 24 * 60 * 60e3) {
         events.push({ kind: 'new', item: it, changeNote: '' });
       }
@@ -412,10 +433,24 @@ export function collectFreshDiffEvents(items, snapshots, now = Date.now()) {
         ? primed.print
         : '';
 
+      const hadPrevLangCount = prev.langs.size;
+      const hadPrevQualCount = prev.quals.size;
+      const hadPrevEpCount = prev.epTags.size;
+      const hadPrevPrint = prev.print;
+
       langs.forEach((l) => prev.langs.add(l));
       quals.forEach((q) => prev.quals.add(q));
       epTags.forEach((e) => prev.epTags.add(e));
       if (upgradedPrint || (!prev.print && it.print)) prev.print = it.print;
+
+      if (
+        prev.langs.size !== hadPrevLangCount
+        || prev.quals.size !== hadPrevQualCount
+        || prev.epTags.size !== hadPrevEpCount
+        || prev.print !== hadPrevPrint
+      ) {
+        persistStore?.save?.(sk, prev);
+      }
 
       if (it._hadPrimedPost && (addedLangs.length || addedQuals.length || addedEps.length || upgradedPrint)) {
         const parts = [];
@@ -557,9 +592,9 @@ async function refresh() {
       }));
     }
 
-    // Detect brand-new titles and incremental audio/quality/episode updates
-    // ONLY from sources already primed at startup (never flooding on boot).
-    const events = collectFreshDiffEvents(items, prevSnapshots, now);
+    // Hydrate persisted snapshot state from MongoDB (if connected), then diff.
+    await hydrateFreshSnapshots();
+    const events = collectFreshDiffEvents(items, prevSnapshots, now, freshStore);
 
     if (tmv.length) primedSources.add('tamilmv');
     if (hd.length) primedSources.add('hdhub');

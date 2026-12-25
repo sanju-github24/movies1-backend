@@ -1,5 +1,4 @@
 import express from 'express';
-import webpush from 'web-push';
 import cors from 'cors';
 import 'dotenv/config';
 import { delimiter as pathDelimiter, resolve as resolvePath } from 'path';
@@ -28,7 +27,7 @@ import puppeteer from "puppeteer";
 
 import bunnyRoutes from "./routes/bunnyRoutes.js";
 import bmsRouter from "./routes/bms.js";
-import tmdbRouter from './routes/tmdbRoutes.js';
+import tmdbRouter, { TMDB_API_KEY } from './routes/tmdbRoutes.js';
 import geminiRoutes from './routes/geminiRoutes.js';
 import autofillRouter from './routes/autofill.js';
 import saavnRouter, { searchSongs } from './routes/saavnRoutes.js';
@@ -43,7 +42,7 @@ import { resolve as castleResolve, revalidateCastleDoc, subtitleProxy as castleS
 import bollyflixRouter from './routes/bollyflixRoutes.js';
 import hdhubRouter from './routes/hdhubRoutes.js';
 import freshRouter, { freshItems, setFreshNotifier } from './routes/freshRoutes.js';
-import { createTelegramNotifier, releaseFacets } from './utils/telegramNotifier.js';
+import { createNotificationsModule } from './routes/notificationsRoutes.js';
 import { cleanReleaseName } from './utils/titleNames.js';
 import moviboxRouter, { revalidateMovieboxDoc } from './routes/moviboxRoutes.js';
 import india4moviesRouter from './routes/india4moviesRoutes.js';
@@ -185,7 +184,7 @@ const isLocalOrigin = (o) =>
 
 const corsOptions = {
   origin: function (origin, callback) {
-    console.log('Incoming Request Origin:', origin);
+    if (process.env.DEBUG_CORS === '1') console.log('Incoming Request Origin:', origin);
     if (!origin) return callback(null, true);
     // Allow any localhost / 127.0.0.1 origin in development
     if (
@@ -2857,9 +2856,9 @@ async function mxHero() {
 
    Netflix search is login-gated, so the id can't be looked up from a name —
    pass ?netflixId=, optionally with ?title= to verify the page matches.        */
-// TMDB lookups for this route (the rest of the TMDB surface lives in routes/tmdbRoutes.js).
+// TMDB lookups for this route (key shared cleanly with routes/tmdbRoutes.js).
 const BASE_URL_TMDB = 'https://api.themoviedb.org/3/';
-const TMDB_KEY = process.env.TMDB_API_KEY || '452111addfd12727f394865d09a805b4';
+const TMDB_KEY = TMDB_API_KEY;
 
 /* TMDB doesn't carry Netflix ids and Netflix's own search is login-gated, but
    Wikidata publishes them (P1874) against the IMDb id (P345). So:
@@ -4559,375 +4558,21 @@ app.get('/sitemap.xml', async (req, res) => {
   return res.send(body);
 });
 
-/* ─────────────────────────────────────────────────────────────────────
-   New-upload notifications.
-
-   Search is a slow and, for this catalogue, unreliable way to be found. A
-   visitor who agrees to be told when something lands comes back on every
-   upload without anyone's ranking algorithm in the way — which is the only
-   audience that is really ours.
-
-   Note this deliberately does NOT use public/service-worker.js: that file is
-   an ad network's push script, and registering it would hand our visitors'
-   push subscriptions to them. Ours lives at /push-sw.js.
-   ───────────────────────────────────────────────────────────────────── */
-const VAPID_PUBLIC = process.env.VAPID_PUBLIC_KEY || '';
-const VAPID_PRIVATE = process.env.VAPID_PRIVATE_KEY || '';
-
-/* A subscription is a credential: endpoint plus keys is everything needed to
-   push to that device. The rest of this server runs on the anon key, which is
-   the key the browser holds too — so storing subscriptions under it would mean
-   anyone could list them, or delete every one. This table is therefore reached
-   only with the service role, and RLS is left on with no policies so the anon
-   key cannot touch it at all. No service key, no push: refusing to start the
-   feature is better than running it wide open. */
-const SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
-const supabaseAdmin = SERVICE_KEY
-  ? createClient(process.env.SUPABASE_URL, SERVICE_KEY, { auth: { persistSession: false } })
-  : null;
-
-const pushReady = !!(VAPID_PUBLIC && VAPID_PRIVATE && supabaseAdmin);
-if (pushReady) {
-  webpush.setVapidDetails(process.env.VAPID_SUBJECT || SITE_ORIGIN, VAPID_PUBLIC, VAPID_PRIVATE);
-} else {
-  console.warn('⚠️  push notifications are off — need VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY'
-    + ' and SUPABASE_SERVICE_ROLE_KEY'
-    + ` (have: ${[VAPID_PUBLIC && 'vapid-public', VAPID_PRIVATE && 'vapid-private',
-    supabaseAdmin && 'service-key'].filter(Boolean).join(', ') || 'none'})`);
-}
-
-/* The browser needs the public key to subscribe. Served rather than baked into
-   the bundle, so rotating the pair does not need a frontend deploy. */
-app.get('/api/push/key', (req, res) =>
-  res.json({ enabled: pushReady, key: VAPID_PUBLIC }));
-
-app.post('/api/push/subscribe', async (req, res) => {
-  if (!pushReady) return res.status(503).json({ success: false, error: 'notifications are not configured' });
-  const sub = req.body?.subscription;
-  if (!sub?.endpoint || !sub?.keys?.p256dh || !sub?.keys?.auth) {
-    return res.status(400).json({ success: false, error: 'not a push subscription' });
-  }
-  try {
-    /* Keyed on the endpoint, which is what the browser hands out and what
-       identifies the device — re-subscribing must update, never duplicate. */
-    const { error } = await supabaseAdmin.from('push_subscriptions').upsert({
-      endpoint: sub.endpoint,
-      p256dh: sub.keys.p256dh,
-      auth: sub.keys.auth,
-      user_agent: String(req.get('user-agent') || '').slice(0, 300),
-      created_at: new Date().toISOString(),
-    }, { onConflict: 'endpoint' });
-    if (error) throw error;
-    res.json({ success: true });
-  } catch (e) {
-    console.error('❌ push subscribe:', e.message);
-    res.status(500).json({ success: false, error: e.message });
-  }
-});
-
-app.post('/api/push/unsubscribe', async (req, res) => {
-  if (!pushReady) return res.status(503).json({ success: false, error: 'notifications are not configured' });
-  const endpoint = String(req.body?.endpoint || '');
-  if (!endpoint) return res.status(400).json({ success: false, error: 'endpoint required' });
-  try {
-    await supabaseAdmin.from('push_subscriptions').delete().eq('endpoint', endpoint);
-    res.json({ success: true });
-  } catch (e) {
-    res.status(500).json({ success: false, error: e.message });
-  }
-});
-
-/* Send to everyone, dropping the subscriptions the browser vendor tells us are
-   dead. 404/410 means the user uninstalled or revoked; keeping those forever
-   turns a broadcast into thousands of pointless requests. */
-async function pushToAll({ title, body, url, image, dryRun }) {
-  if (!pushReady) return { skipped: 'push is not configured' };
-  const { data, error } = await supabaseAdmin
-    .from('push_subscriptions').select('endpoint, p256dh, auth, created_at').limit(20000);
-  if (error) throw error;
-
-  /* A dry run answers "who would this reach, and are they real?" without
-     waking anyone up. Hosts only — an endpoint plus its keys is a credential,
-     and this response should never be the thing that leaks one. */
-  if (dryRun) {
-    const hosts = {};
-    for (const r of data || []) {
-      let h = 'unparseable';
-      try { h = new URL(r.endpoint).hostname; } catch { /* keep the placeholder */ }
-      hosts[h] = (hosts[h] || 0) + 1;
-    }
-    return { dryRun: true, total: (data || []).length, hosts };
-  }
-
-  const payload = JSON.stringify({ title, body, url, image });
-  let sent = 0; const dead = [];
-  await Promise.all((data || []).map(async (row) => {
-    try {
-      await webpush.sendNotification(
-        { endpoint: row.endpoint, keys: { p256dh: row.p256dh, auth: row.auth } }, payload);
-      sent += 1;
-    } catch (e) {
-      if (e.statusCode === 404 || e.statusCode === 410) dead.push(row.endpoint);
-    }
-  }));
-  if (dead.length) await supabaseAdmin.from('push_subscriptions').delete().in('endpoint', dead);
-  return { sent, pruned: dead.length, total: (data || []).length };
-}
-
-/* Fired by the ingest box the moment a title is published. Authenticated with
-   an HMAC of the slug under the secret the box and this server already share
-   for signing links — an unauthenticated broadcast endpoint would let anyone
-   push a notification to every subscriber we have. */
-app.post('/api/push/broadcast', async (req, res) => {
-  const slug = String(req.body?.slug || '').trim();
-  const given = String(req.get('x-publish-sig') || '');
-  const secret = process.env.SIGNING_SECRET || '';
-  if (!slug || !secret) return res.status(400).json({ success: false, error: 'slug required' });
-
-  const want = crypto.createHmac('sha256', secret).update(slug).digest('hex');
-  const a = Buffer.from(given), b = Buffer.from(want);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-    return res.status(401).json({ success: false, error: 'bad signature' });
-  }
-
-  try {
-    const { data } = await supabase
-      .from('watch_html')
-      .select('title, poster, cover_poster, genres, imdb_rating, tmdb_id, content_type, download_links, episodes')
-      .eq('slug', slug)
-      .single();
-    const name = cleanReleaseName(data?.title || slug);
-    const yearMatch = String(data?.title || '').match(/\(((?:19|20)\d{2})\)/)?.[1] || '';
-    const url = `${SITE_ORIGIN}/watch/${encodeURIComponent(slug)}`;
-    const dryRun = req.body?.dryRun === true;
-
-    const out = await pushToAll({
-      title: 'New on AnchorMovies', body: name, url, image: data?.poster || undefined, dryRun,
-    });
-    console.log(`🔔 push "${name}":`, JSON.stringify(out));
-
-    /* One hook, two channels: the people who subscribed in a browser and the
-       ones who follow the channel. Telegram is skipped on a dry run — a dry
-       run must never be the thing that posts publicly. */
-    let telegram = { skipped: 'dry run' };
-    if (!dryRun) {
-      const facets = releaseFacets(data?.download_links, data?.title || '', data?.episodes);
-      const isTv = data?.content_type === 'tv' || (Array.isArray(data?.episodes) && data.episodes.length > 0);
-      telegram = await telegramNotifier.announce({
-        name,
-        slug,
-        url,
-        tmdbId: data?.tmdb_id || null,
-        contentType: isTv ? 'tv' : (data?.content_type || 'movie'),
-        year: yearMatch,
-        poster: data?.poster || '',
-        coverPoster: data?.cover_poster || '',
-        genres: Array.isArray(data?.genres) ? data.genres : [],
-        rating: data?.imdb_rating || '',
-        facets,
-      });
-      console.log(`📣 telegram "${name}":`, JSON.stringify(telegram));
-    }
-    res.json({ success: true, ...out, telegram });
-  } catch (e) {
-    console.error('❌ push broadcast:', e.message);
-    res.status(500).json({ success: false, error: e.message });
-  }
-});
-
-/* Drop subscriptions by endpoint host. A test row, or a push service that has
-   gone away for good, cannot be pruned by the 404/410 path — a host that does
-   not resolve raises a network error, which is exactly what a transient outage
-   looks like, and deleting real subscribers on one of those would be
-   unforgivable. So it is done deliberately, signed, and never automatically. */
-app.post('/api/push/prune-host', async (req, res) => {
-  const host = String(req.body?.host || '').trim().toLowerCase();
-  const given = String(req.get('x-publish-sig') || '');
-  const secret = process.env.SIGNING_SECRET || '';
-  if (!pushReady) return res.status(503).json({ success: false, error: 'notifications are not configured' });
-  if (!host || !secret) return res.status(400).json({ success: false, error: 'host required' });
-
-  const want = crypto.createHmac('sha256', secret).update(host).digest('hex');
-  const a = Buffer.from(given), b = Buffer.from(want);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-    return res.status(401).json({ success: false, error: 'bad signature' });
-  }
-  try {
-    const { data } = await supabaseAdmin.from('push_subscriptions').select('endpoint').limit(20000);
-    const doomed = (data || []).filter((r) => {
-      try { return new URL(r.endpoint).hostname.toLowerCase() === host; } catch { return false; }
-    }).map((r) => r.endpoint);
-    if (doomed.length) await supabaseAdmin.from('push_subscriptions').delete().in('endpoint', doomed);
-    console.log(`🧹 pruned ${doomed.length} subscription(s) on ${host}`);
-    res.json({ success: true, pruned: doomed.length });
-  } catch (e) {
-    res.status(500).json({ success: false, error: e.message });
-  }
-});
-
-/* ─────────────────────────────────────────────────────────────────────
-   Telegram channel announcements.
-
-   This is where this audience already is. A channel post reaches every
-   subscriber the moment it is made, it is forwardable, and no ranking
-   algorithm sits between us and them — which makes it worth more than the
-   search work, honestly, and it costs one API call per upload.
-
-   Posts through the bot's token (BOT_TOKEN) only — nothing polls it. Set TELEGRAM_CHANNEL
-   to the channel (@name, or the -100… id for a private one) and add the bot
-   as an administrator with "post messages". Unset, this does nothing.
-   ───────────────────────────────────────────────────────────────────── */
-const TELEGRAM_TOKEN = process.env.BOT_TOKEN || '';
-const TELEGRAM_CHANNEL = process.env.TELEGRAM_CHANNEL || '';
-const telegramReady = !!(TELEGRAM_TOKEN && TELEGRAM_CHANNEL);
-if (!telegramReady) {
-  console.warn('⚠️  Telegram announcements are off — set TELEGRAM_CHANNEL'
-    + `${TELEGRAM_TOKEN ? '' : ' and BOT_TOKEN'}`);
-}
-
-const telegramNotifier = createTelegramNotifier({
-  token: TELEGRAM_TOKEN,
-  channel: TELEGRAM_CHANNEL,
-  tmdbKey: TMDB_KEY,
-  baseTmdbUrl: BASE_URL_TMDB,
+const {
+  router: notificationsRouter,
+  pushReady,
+  pushToAll,
+} = createNotificationsModule({
+  supabase,
+  isPrimary,
   siteOrigin: SITE_ORIGIN,
+  baseTmdbUrl: BASE_URL_TMDB,
+  tmdbKey: TMDB_KEY,
+  setFreshNotifier,
+  setHdplay4uNotifier,
 });
+app.use(notificationsRouter);
 
-const watchHtmlSnapshots = new Map();
-let watchHtmlPrimed = false;
-
-async function checkWatchHtmlUpdates() {
-  if (!telegramReady) return;
-  try {
-    const { data: rows, error } = await supabase
-      .from('watch_html')
-      .select('slug, title, poster, cover_poster, genres, imdb_rating, tmdb_id, content_type, download_links, episodes, created_at')
-      .order('created_at', { ascending: false })
-      .limit(80);
-    if (error) {
-      console.warn('   watch_html telegram query error:', error.message);
-      return;
-    }
-    if (!Array.isArray(rows)) return;
-
-    const now = Date.now();
-    for (const r of rows) {
-      if (!r?.slug) continue;
-      const facets = releaseFacets(r.download_links, r.title || '', r.episodes);
-      const isTv = r.content_type === 'tv' || (Array.isArray(r.episodes) && r.episodes.length > 0);
-      const ctype = isTv ? 'tv' : (r.content_type || 'movie');
-      const dedupeKey = r.tmdb_id ? `${ctype}:${r.tmdb_id}` : `slug:${r.slug}`;
-      const prev = watchHtmlSnapshots.get(r.slug);
-
-      if (!watchHtmlPrimed) {
-        watchHtmlSnapshots.set(r.slug, {
-          langs: new Set(facets.langs),
-          quals: new Set(facets.qualities),
-          print: facets.print || '',
-          episodes: facets.episodes || 0,
-        });
-        telegramNotifier.seedSnapshot({
-          dedupeKey,
-          langs: facets.langs,
-          qualities: facets.qualities,
-          print: facets.print || '',
-          episodes: facets.episodes || 0,
-        });
-        continue;
-      }
-
-      if (!prev) {
-        watchHtmlSnapshots.set(r.slug, {
-          langs: new Set(facets.langs),
-          quals: new Set(facets.qualities),
-          print: facets.print || '',
-          episodes: facets.episodes || 0,
-        });
-        const ageMs = r.created_at ? (now - Date.parse(r.created_at)) : 0;
-        if (ageMs <= 24 * 60 * 60e3 && (facets.qualities.length || facets.langs.length || facets.episodes > 0)) {
-          const name = cleanReleaseName(r.title || r.slug);
-          const yearMatch = String(r.title || '').match(/\(((?:19|20)\d{2})\)/)?.[1] || '';
-          const url = `${SITE_ORIGIN}/watch/${encodeURIComponent(r.slug)}`;
-          await telegramNotifier.announce({
-            name,
-            slug: r.slug,
-            url,
-            tmdbId: r.tmdb_id || null,
-            contentType: ctype,
-            year: yearMatch,
-            poster: r.poster || '',
-            coverPoster: r.cover_poster || '',
-            genres: Array.isArray(r.genres) ? r.genres : [],
-            rating: r.imdb_rating || '',
-            facets,
-          });
-        }
-        continue;
-      }
-
-      const addedLangs = facets.langs.filter((l) => !prev.langs.has(l));
-      const addedQuals = facets.qualities.filter((q) => !prev.quals.has(q));
-      const upgradedPrint = (/WEB|BluRay|BDRip|HDRip|HDTV|DVDRip/i.test(facets.print) && prev.print && !/WEB|BluRay|BDRip|HDRip|HDTV|DVDRip/i.test(prev.print))
-        ? facets.print
-        : '';
-      const addedEps = (facets.episodes > prev.episodes) ? `${facets.episodes} eps` : '';
-
-      facets.langs.forEach((l) => prev.langs.add(l));
-      facets.qualities.forEach((q) => prev.quals.add(q));
-      if (upgradedPrint || (!prev.print && facets.print)) prev.print = facets.print;
-      if (facets.episodes > prev.episodes) prev.episodes = facets.episodes;
-
-      if (addedLangs.length || addedQuals.length || upgradedPrint || addedEps) {
-        const parts = [];
-        if (addedLangs.length) parts.push(`${addedLangs.join(', ')} audio`);
-        if (addedQuals.length) parts.push(addedQuals.join(', '));
-        if (upgradedPrint) parts.push(upgradedPrint);
-        if (addedEps) parts.push(addedEps);
-        const name = cleanReleaseName(r.title || r.slug);
-        const yearMatch = String(r.title || '').match(/\(((?:19|20)\d{2})\)/)?.[1] || '';
-        const url = `${SITE_ORIGIN}/watch/${encodeURIComponent(r.slug)}`;
-        await telegramNotifier.announce({
-          name,
-          slug: r.slug,
-          url,
-          tmdbId: r.tmdb_id || null,
-          contentType: ctype,
-          year: yearMatch,
-          poster: r.poster || '',
-          coverPoster: r.cover_poster || '',
-          genres: Array.isArray(r.genres) ? r.genres : [],
-          rating: r.imdb_rating || '',
-          changeNote: `Added: ${parts.join(' · ')}`,
-          facets,
-        });
-      }
-    }
-
-    if (!watchHtmlPrimed) {
-      watchHtmlPrimed = true;
-      console.log(`📺 Telegram watch_html alerts primed (${watchHtmlSnapshots.size} titles)`);
-    }
-  } catch (e) {
-    console.warn('   watch_html telegram poll failed:', e.message);
-  }
-}
-
-if (isPrimary && telegramReady) {
-  setFreshNotifier((events) => telegramNotifier.announceFreshEvents(events));
-  setHdplay4uNotifier((events) => telegramNotifier.announceFreshEvents(events));
-  setTimeout(checkWatchHtmlUpdates, 30_000).unref?.();
-  setInterval(checkWatchHtmlUpdates, 5 * 60e3).unref?.();
-}
-
-/* What address does MX actually see us coming from?
-
-   "Set a proxy and it still says region-blocked" has two very different causes
-   — the proxy is not in the path at all, or it is and MX blocks it anyway —
-   and they need opposite fixes. This asks an echo service the same way mxFetch
-   asks MX, so the answer is the egress the MX calls really use.
-
-   Signed, because the egress address of a server is not something to hand to
-   anyone who finds the URL. */
 app.get('/api/mx/egress', async (req, res) => {
   const given = String(req.get('x-publish-sig') || '');
   const secret = process.env.SIGNING_SECRET || '';
@@ -4957,8 +4602,6 @@ app.get('/api/mx/egress', async (req, res) => {
   }
 });
 
-/* What the ICC harvester last did. It runs in the background behind a
-   catch, so without this a failure is invisible from outside the box. */
 app.get('/api/icc/harvest-status', (req, res) => {
   res.json({
     lastRunAt: _iccHarvestedAt ? new Date(_iccHarvestedAt).toISOString() : null,
@@ -4966,101 +4609,6 @@ app.get('/api/icc/harvest-status', (req, res) => {
     phase: _iccPhase,
     lastError: _iccHarvestError,
   });
-});
-
-/* Where to send a visitor who wants the channel.
-   Served rather than hardcoded in the frontend: the link then always matches
-   whatever TELEGRAM_CHANNEL is actually set to, and changing channels needs no
-   site deploy. A private channel (-100…) has no public link, so the bot is
-   asked for its username once and the answer is kept. */
-let channelLink = null;      // null = not resolved yet, '' = none available
-app.get('/api/telegram/channel', async (req, res) => {
-  if (!telegramReady) return res.json({ enabled: false });
-  if (channelLink === null) {
-    if (TELEGRAM_CHANNEL.startsWith('@')) {
-      channelLink = `https://t.me/${TELEGRAM_CHANNEL.slice(1)}`;
-    } else {
-      try {
-        const chat = await telegramNotifier.tg('getChat', {});
-        channelLink = chat?.username ? `https://t.me/${chat.username}` : '';
-      } catch (e) {
-        console.warn('   telegram getChat failed:', e.message);
-        channelLink = '';
-      }
-    }
-  }
-  res.set('Cache-Control', 'public, max-age=300');
-  res.json({ enabled: !!channelLink, url: channelLink || undefined });
-});
-
-/* cleanReleaseName is shared from ./utils/titleNames.js */
-
-/* ─────────────────────────────────────────────────────────────────────
-   IndexNow — tell search engines about a page the moment it exists.
-
-   The sitemap is generated per request, so a new upload is listed the instant
-   its row is written; what it does not do is make anyone come and look. This
-   pushes the URL instead of waiting to be crawled.
-
-   Honest about the reach: IndexNow is Bing, Yandex, Seznam and Naver. Google
-   does not take part — it dropped its own sitemap ping in 2023 — so for Google
-   the sitemap's <lastmod> and Search Console remain the route. That is worth
-   having anyway rather than nothing.
-
-   The key is public by design: it is proved by serving it at the site root, so
-   there is nothing here to keep secret.
-   ───────────────────────────────────────────────────────────────────── */
-const INDEXNOW_KEY = process.env.INDEXNOW_KEY || '090e2fa0c278580e7080d0e8f0210344';
-const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
-
-async function submitIndexNow(slugs = []) {
-  const clean = [...new Set(slugs.map(String).filter((x) => SLUG_RE.test(x)))].slice(0, 1000);
-  if (!clean.length) return { ok: false, skipped: 'no valid slugs' };
-
-  /* URLs are BUILT here from a slug, never accepted whole from the caller —
-     an endpoint that forwards arbitrary URLs is an open relay for someone
-     else's spam, submitted under our host's key. */
-  const host = new URL(SITE_ORIGIN).host;
-  const urlList = clean.map((slug) => `${SITE_ORIGIN}/watch/${encodeURIComponent(slug)}`);
-
-  const res = await fetch('https://api.indexnow.org/indexnow', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json; charset=utf-8' },
-    body: JSON.stringify({ host, key: INDEXNOW_KEY, keyLocation: `${SITE_ORIGIN}/${INDEXNOW_KEY}.txt`, urlList }),
-    signal: AbortSignal.timeout(15000),
-  });
-  // 200 accepted, 202 accepted but the key is still being verified.
-  return { ok: res.status === 200 || res.status === 202, status: res.status, submitted: urlList.length };
-}
-
-/* Called by the ingest box after it publishes, and by the studio editor after
-   a save. Unauthenticated on purpose: the worst anyone can do with it is ask
-   Bing to re-crawl a page of ours that is already public. */
-app.post('/api/index-now', async (req, res) => {
-  const raw = req.body?.slugs || req.body?.slug || [];
-  const slugs = Array.isArray(raw) ? raw : [raw];
-  try {
-    const out = await submitIndexNow(slugs);
-    if (out.skipped) return res.status(400).json({ success: false, error: out.skipped });
-    console.log(`🔔 IndexNow: ${out.submitted} url(s) → ${out.status}`);
-    return res.json({ success: out.ok, ...out });
-  } catch (e) {
-    // Never fail an upload because a search engine was unreachable.
-    console.error('❌ IndexNow:', e.message);
-    return res.status(502).json({ success: false, error: e.message });
-  }
-});
-
-/* The key file, proving to IndexNow that this host is ours to submit. Served
-   from here so it cannot drift out of sync with the key the code sends. */
-app.get(`/${INDEXNOW_KEY}.txt`, (req, res) => {
-  res.set('Content-Type', 'text/plain; charset=utf-8');
-  res.send(INDEXNOW_KEY);
-});
-
-app.get('/robots.txt', (req, res) => {
-  res.set('Content-Type', 'text/plain; charset=utf-8');
-  res.send(`User-agent: *\nAllow: /\n\nSitemap: ${SITE_ORIGIN}/sitemap.xml\n`);
 });
 
 app.get('/', (req, res) => res.send('✅ API is live'));

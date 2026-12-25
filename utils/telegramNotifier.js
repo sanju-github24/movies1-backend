@@ -1,3 +1,5 @@
+import mongoose from 'mongoose';
+import TelegramAnnouncement from '../models/TelegramAnnouncement.js';
 import { cleanReleaseName } from './titleNames.js';
 
 const TMDB_IMG = 'https://image.tmdb.org/t/p/';
@@ -6,6 +8,37 @@ const CLEAN_PRINT = /WEB|BluRay|BDRip|HDRip|HDTV|DVDRip/i;
 
 export const tgEscape = (t = '') => String(t)
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+/** Default MongoDB persistence store for announcement/snapshot state. */
+export function createMongoAnnouncementStore(prefix = '') {
+  const isReady = () => mongoose.connection?.readyState === 1;
+  return {
+    async loadAll(limit = 1500) {
+      if (!isReady()) return [];
+      const query = prefix ? { key: { $regex: `^${prefix}` } } : { key: { $not: /^(?:fresh|watch_html):/ } };
+      return TelegramAnnouncement.find(query).sort({ updatedAt: -1 }).limit(limit).lean().catch(() => []);
+    },
+    async save(key, entry) {
+      if (!isReady() || !key) return;
+      const fullKey = `${prefix}${key}`;
+      await TelegramAnnouncement.updateOne(
+        { key: fullKey },
+        {
+          $set: {
+            langs: [...(entry.langs || [])],
+            quals: [...(entry.quals || [])],
+            print: entry.print || '',
+            epCount: Number(entry.epKey || entry.epCount || 0) || 0,
+            epTags: [...(entry.epTags || [])],
+            lastChangeNote: entry.lastChangeNote || '',
+            expiresAt: new Date(Date.now() + 45 * 86400_000),
+          },
+        },
+        { upsert: true }
+      ).catch(() => {});
+    },
+  };
+}
 
 export function formatRuntime(val) {
   if (val == null || val === '') return '';
@@ -149,7 +182,6 @@ export function buildTelegramCaption({
   }
 
   const base = lines.join('\n');
-  // sendPhoto caption limit is 1024 chars; reserve space for blockquote tags + margin
   const budget = Math.min(260, Math.max(0, 960 - base.length - 30));
   const snippet = truncateOverview(overview, budget);
   if (snippet) {
@@ -190,12 +222,31 @@ export function createTelegramNotifier({
   baseTmdbUrl = 'https://api.themoviedb.org/3/',
   siteOrigin = 'https://www.1anchormovies.buzz',
   fetchImpl = fetch,
+  store = null,
 }) {
   const ready = !!(token && channel);
-  const metaCache = new Map(); // cacheKey -> { expiresAt, value }
-  const announced = new Map(); // dedupeKey -> { langs: Set, quals: Set, print, epKey, at }
+  const metaCache = new Map();
+  const announced = new Map();
+  const persist = store || (store === null ? createMongoAnnouncementStore('') : null);
+  let hydrated = false;
   let sendChain = Promise.resolve();
   let lastSentAt = 0;
+
+  async function hydrate() {
+    if (hydrated || !persist?.loadAll) return;
+    hydrated = true;
+    const rows = await persist.loadAll(1200).catch(() => []);
+    for (const row of rows) {
+      if (!row?.key || announced.has(row.key)) continue;
+      announced.set(row.key, {
+        langs: new Set(row.langs || []),
+        quals: new Set(row.quals || []),
+        print: row.print || '',
+        epKey: row.epCount > 0 ? String(row.epCount) : '',
+        at: row.updatedAt ? Date.parse(row.updatedAt) : Date.now(),
+      });
+    }
+  }
 
   async function tg(method, body) {
     const res = await fetchImpl(`https://api.telegram.org/bot${token}/${method}`, {
@@ -282,17 +333,19 @@ export function createTelegramNotifier({
     const normLangs = [...new Set(langs)];
 
     if (!prev) {
-      announced.set(dedupeKey, {
+      const entry = {
         langs: new Set(normLangs),
         quals: new Set(normQuals),
         print: print || '',
         epKey,
         at: Date.now(),
-      });
-      if (announced.size > 800) {
+      };
+      announced.set(dedupeKey, entry);
+      if (announced.size > 1400) {
         const oldest = announced.keys().next().value;
         announced.delete(oldest);
       }
+      persist?.save?.(dedupeKey, { ...entry, lastChangeNote: changeNote || '' });
       return { skip: false, computedChange: changeNote || '' };
     }
 
@@ -307,7 +360,10 @@ export function createTelegramNotifier({
     if (episodes > Number(prev.epKey || 0)) prev.epKey = epKey;
     prev.at = Date.now();
 
-    if (changeNote) return { skip: false, computedChange: changeNote };
+    if (changeNote) {
+      persist?.save?.(dedupeKey, { ...prev, lastChangeNote: changeNote });
+      return { skip: false, computedChange: changeNote };
+    }
     if (!addedLangs.length && !addedQuals.length && !upgradedPrint && !addedEp) {
       return { skip: true, computedChange: '' };
     }
@@ -317,7 +373,9 @@ export function createTelegramNotifier({
     if (addedQuals.length) parts.push(addedQuals.join(', '));
     if (upgradedPrint) parts.push(upgradedPrint);
     if (addedEp) parts.push(addedEp);
-    return { skip: false, computedChange: `Added: ${parts.join(' · ')}` };
+    const computed = `Added: ${parts.join(' · ')}`;
+    persist?.save?.(dedupeKey, { ...prev, lastChangeNote: computed });
+    return { skip: false, computedChange: computed };
   }
 
   function enqueue(fn) {
@@ -352,6 +410,7 @@ export function createTelegramNotifier({
     skipDedupe = false,
   }) {
     if (!ready) return { skipped: 'telegram is not configured' };
+    await hydrate();
 
     const langs = facets.langs || [];
     const qualities = facets.qualities || [];
@@ -428,6 +487,7 @@ export function createTelegramNotifier({
 
   return {
     ready,
+    hydrate,
     tg,
     announce,
     announceFreshEvents: async (events = []) => {
@@ -462,6 +522,8 @@ export function createTelegramNotifier({
       return results;
     },
     seedSnapshot: (args) => {
+      const key = args?.dedupeKey;
+      if (!key || announced.has(key)) return;
       recordAndCheckDuplicate({ ...args, changeNote: '' });
     },
   };

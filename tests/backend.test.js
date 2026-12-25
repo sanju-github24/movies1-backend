@@ -1,0 +1,199 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildTelegramCaption,
+  createTelegramNotifier,
+  formatRuntime,
+  releaseFacets,
+} from '../utils/telegramNotifier.js';
+import { collectFreshDiffEvents } from '../routes/freshRoutes.js';
+import { processWatchHtmlRows } from '../routes/notificationsRoutes.js';
+
+test('formatRuntime formats minutes concisely', () => {
+  assert.equal(formatRuntime(119), '1h 59m');
+  assert.equal(formatRuntime(52), '52m');
+  assert.equal(formatRuntime(120), '2h');
+  assert.equal(formatRuntime('1h 45m'), '1h 45m');
+});
+
+test('buildTelegramCaption formats StreamingAlert initial and update cards cleanly', () => {
+  const initCaption = buildTelegramCaption({
+    title: 'Adhure Hum Adhure Tum',
+    year: '2026',
+    url: 'https://www.1anchormovies.buzz/watch/adhure-hum-adhure-tum-2026',
+    runtime: '1h 59m',
+    certification: 'NC16',
+    genres: ['Comedy', 'Romance'],
+    langs: ['Hindi'],
+    qualities: ['480p', '720p', '1080p'],
+    overview: 'Former cricket star Raghav Dhawan scrambles to reclaim his life.',
+  });
+  assert.match(initCaption, /<b><a href="https:\/\/www\.1anchormovies\.buzz\/watch\/adhure-hum-adhure-tum-2026">Adhure Hum Adhure Tum \(2026\)<\/a><\/b>/);
+  assert.match(initCaption, /⏱️ 1h 59m • 🏷️ NC16/);
+  assert.match(initCaption, /🎭 Comedy, Romance/);
+  assert.match(initCaption, /🔊 Hindi/);
+  assert.match(initCaption, /💿 480p · 720p · 1080p/);
+  assert.match(initCaption, /<blockquote>Former cricket star/);
+  assert.ok(!initCaption.includes('🆕'));
+  assert.ok(initCaption.length <= 1024);
+
+  const updCaption = buildTelegramCaption({
+    title: 'Adhure Hum Adhure Tum',
+    year: '2026',
+    url: 'https://www.1anchormovies.buzz/watch/adhure-hum-adhure-tum-2026',
+    changeNote: 'Added: Tamil, Telugu audio',
+    runtime: 119,
+    certification: 'NC16',
+    genres: ['Comedy', 'Romance'],
+    langs: ['Hindi', 'Tamil', 'Telugu'],
+    qualities: ['480p', '720p', '1080p'],
+    overview: 'Former cricket star Raghav Dhawan scrambles to reclaim his life.',
+  });
+  assert.match(updCaption, /🆕 <b>Added: Tamil, Telugu audio<\/b>/);
+  assert.match(updCaption, /🔊 Hindi, Tamil, Telugu/);
+});
+
+test('releaseFacets extracts qualities, print, langs, and episode count', () => {
+  const f = releaseFacets([
+    { quality: '1080p WEB-DL Hindi + Tamil', links: [{ name: 'E01' }, { name: 'E02' }] },
+    { quality: '720p 480p', links: [{ name: 'part1' }] },
+  ], 'Show (2026)');
+  assert.deepEqual(f.qualities, ['480p', '720p', '1080p']);
+  assert.equal(f.print, 'WEB-DL');
+  assert.deepEqual(f.langs, ['Hindi', 'Tamil']);
+  assert.equal(f.episodes, 2);
+});
+
+test('collectFreshDiffEvents primes cleanly and persists incremental updates', () => {
+  const snaps = new Map();
+  const saved = new Map();
+  const store = { save: (k, e) => saved.set(k, e) };
+  const now = Date.now();
+
+  assert.equal(collectFreshDiffEvents([{
+    _snapKey: 'movie:100',
+    _hadPrimedPost: false,
+    _epTags: [],
+    _primed: { langs: [], quals: [], epTags: [], print: '' },
+    tmdb_id: 100, content_type: 'movie', title: 'Film', slug: 'film-2026',
+    languages: ['Hindi'], qualities: ['480p', '720p', '1080p'], print: 'WEB-DL',
+    first_seen: new Date(now - 1000).toISOString(),
+  }], snaps, now, store).length, 0);
+  assert.ok(saved.has('movie:100'));
+
+  const evs = collectFreshDiffEvents([{
+    _snapKey: 'movie:100',
+    _hadPrimedPost: true,
+    _epTags: [],
+    _primed: { langs: ['Hindi', 'Tamil'], quals: ['480p', '720p', '1080p', '4K'], epTags: [], print: 'WEB-DL' },
+    tmdb_id: 100, content_type: 'movie', title: 'Film', slug: 'film-2026',
+    languages: ['Hindi', 'Tamil'], qualities: ['480p', '720p', '1080p', '4K'], print: 'WEB-DL',
+    first_seen: new Date(now - 1000).toISOString(),
+  }], snaps, now, store);
+  assert.equal(evs.length, 1);
+  assert.equal(evs[0].kind, 'update');
+  assert.equal(evs[0].changeNote, 'Added: Tamil audio · 4K');
+  assert.ok(saved.get('movie:100').langs.has('Tamil'));
+});
+
+test('createTelegramNotifier hydrates persisted state across simulated restarts', async () => {
+  const backingDb = new Map();
+  const makeStore = () => ({
+    async loadAll() { return [...backingDb.values()]; },
+    async save(key, entry) {
+      backingDb.set(key, {
+        key,
+        langs: [...entry.langs],
+        quals: [...entry.quals],
+        print: entry.print,
+        epCount: Number(entry.epKey || 0),
+      });
+    },
+  });
+
+  const posted = [];
+  const fetchMock = async (url, opts) => {
+    if (String(url).includes('api.themoviedb.org')) {
+      return {
+        ok: true,
+        json: async () => ({
+          title: 'Adhure Hum Adhure Tum',
+          release_date: '2026-04-01',
+          runtime: 119,
+          genres: [{ name: 'Comedy' }],
+          overview: 'Overview text.',
+          backdrop_path: '/bg.jpg',
+          release_dates: { results: [{ iso_3166_1: 'SG', release_dates: [{ certification: 'NC16' }] }] },
+        }),
+      };
+    }
+    posted.push(JSON.parse(opts.body));
+    return { ok: true, json: async () => ({ ok: true, result: { message_id: posted.length } }) };
+  };
+
+  // Process 1 announces initial Hindi release
+  const n1 = createTelegramNotifier({
+    token: 't', channel: '@c', tmdbKey: 'k', fetchImpl: fetchMock, store: makeStore(),
+  });
+  const r1 = await n1.announce({
+    name: 'Adhure Hum Adhure Tum',
+    slug: 'adhure-hum-adhure-tum-2026',
+    url: 'https://www.1anchormovies.buzz/watch/adhure-hum-adhure-tum-2026',
+    tmdbId: '999', contentType: 'movie', year: '2026',
+    facets: { langs: ['Hindi'], qualities: ['480p', '720p', '1080p'], print: 'WEB-DL' },
+  });
+  assert.equal(r1.posted, 'photo');
+  assert.equal(posted[0].show_caption_above_media, true);
+
+  // Process 2 (fresh instance after restart) must skip exact duplicate AND emit Added update cleanly
+  const n2 = createTelegramNotifier({
+    token: 't', channel: '@c', tmdbKey: 'k', fetchImpl: fetchMock, store: makeStore(),
+  });
+  const rDup = await n2.announce({
+    name: 'Adhure Hum Adhure Tum',
+    slug: 'adhure-hum-adhure-tum-2026',
+    url: 'https://www.1anchormovies.buzz/watch/adhure-hum-adhure-tum-2026',
+    tmdbId: '999', contentType: 'movie', year: '2026',
+    facets: { langs: ['Hindi'], qualities: ['480p', '720p', '1080p'], print: 'WEB-DL' },
+  });
+  assert.equal(rDup.skipped, 'duplicate state already announced');
+
+  const rUpd = await n2.announce({
+    name: 'Adhure Hum Adhure Tum',
+    slug: 'adhure-hum-adhure-tum-2026',
+    url: 'https://www.1anchormovies.buzz/watch/adhure-hum-adhure-tum-2026',
+    tmdbId: '999', contentType: 'movie', year: '2026',
+    facets: { langs: ['Hindi', 'Tamil', 'Telugu'], qualities: ['480p', '720p', '1080p'], print: 'WEB-DL' },
+  });
+  assert.equal(rUpd.posted, 'photo');
+  assert.equal(rUpd.changeNote, 'Added: Tamil, Telugu audio');
+});
+
+test('processWatchHtmlRows detects newly uploaded episodes & audio incrementally', async () => {
+  const snaps = new Map();
+  const baseRow = [{
+    slug: 'my-show-2026',
+    title: 'My Show (2026)',
+    tmdb_id: '555',
+    content_type: 'tv',
+    download_links: [{ quality: '720p Hindi', links: [{ name: 'E01' }] }],
+    episodes: [{ title: 'Ep 1', direct_url: 'https://x/1' }],
+    created_at: new Date().toISOString(),
+  }];
+
+  const p0 = await processWatchHtmlRows(baseRow, snaps, {
+    siteOrigin: 'https://www.1anchormovies.buzz', isPrimed: false,
+  });
+  assert.equal(p0.length, 0);
+
+  const updatedRow = [{
+    ...baseRow[0],
+    download_links: [{ quality: '720p 1080p Hindi Tamil', links: [{ name: 'E01' }, { name: 'E02' }] }],
+    episodes: [{ title: 'Ep 1', direct_url: 'https://x/1' }, { title: 'Ep 2', direct_url: 'https://x/2' }],
+  }];
+  const p1 = await processWatchHtmlRows(updatedRow, snaps, {
+    siteOrigin: 'https://www.1anchormovies.buzz', isPrimed: true,
+  });
+  assert.equal(p1.length, 1);
+  assert.equal(p1[0].changeNote, 'Added: Tamil audio · 1080p · 2 eps');
+});

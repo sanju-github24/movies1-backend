@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "server": "nodemon server.js",
+    "test": "node --test tests/*.test.js",
     "sync-hotstar-sports": "node scripts/sync-hotstar-sports.mjs",
     "postinstall": "puppeteer browsers install chrome && sh scripts/install-python.sh"
   },
