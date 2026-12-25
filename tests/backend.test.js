@@ -14,6 +14,7 @@ import {
   rateLimitByIp,
   securityHeadersMiddleware,
 } from '../utils/httpHardening.js';
+import analyticsRouter from '../routes/analyticsRoutes.js';
 
 test('formatRuntime formats minutes concisely', () => {
   assert.equal(formatRuntime(119), '1h 59m');
@@ -266,4 +267,17 @@ test('gzipResponseMiddleware gzips >1KB JSON responses and passes small ones unt
   assert.equal(big.sent.via, 'send');
   const decoded = JSON.parse(zlib.gunzipSync(big.sent.b).toString('utf8'));
   assert.equal(decoded.items.length, 80);
+});
+
+test('analyticsRouter exposes collect and admin live/watch/sessions endpoints', () => {
+  const routes = analyticsRouter.stack
+    .filter((layer) => layer.route)
+    .map((layer) => ({
+      path: layer.route.path,
+      methods: Object.keys(layer.route.methods),
+    }));
+  const paths = routes.map((r) => r.path);
+  for (const expected of ['/collect', '/summary', '/live', '/sessions', '/watch', '/watch/title']) {
+    assert.ok(paths.includes(expected), `expected route ${expected}`);
+  }
 });

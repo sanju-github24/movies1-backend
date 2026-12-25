@@ -56,6 +56,16 @@ const sessionSchema = new mongoose.Schema({
     utmSource: String, utmMedium: String, utmCampaign: String,
     user: String,
     entry: String, currentPath: String, currentTitle: String,
+    liveStream: {
+        slug: String,
+        title: String,
+        kind: String,
+        section: String,
+        lid: String,
+        liveUrl: String,
+        startedAt: Date,
+        lastAt: Date,
+    },
     pageCount: { type: Number, default: 0 },
     pages: [pageSchema],
 }, { versionKey: false });
@@ -65,6 +75,7 @@ const Visit = mongoose.models.analyticsSession || mongoose.model('analyticsSessi
 const watchSchema = new mongoose.Schema({
     sid: String, vid: { type: String, index: true }, key: String,
     slug: { type: String, index: true }, title: String, contentType: String,
+    kind: String, section: String, lid: String,
     season: Number, episode: Number, epTitle: String, tmdbId: String, poster: String, source: String,
     startedAt: Date, lastAt: { type: Date, index: true },
     seconds: { type: Number, default: 0 }, maxPos: { type: Number, default: 0 }, duration: Number,
@@ -193,6 +204,79 @@ async function record(req) {
                 }, { upsert: true }),
                 Visit.updateOne({ sid: b.sid }, { $set: { lastSeen: now, endedAt: null } }),
             ]);
+        } else if (b.t === 'live_start') {
+            const slug = clip(b.slug, 160);
+            const liveTitle = clip(b.title, 200);
+            if (!slug || !liveTitle) return;
+            const kind = b.kind === 'live_tv' ? 'live_tv' : 'live_sports';
+            const section = clip(b.section, 80) || (kind === 'live_tv' ? 'Live TV' : 'Live Sports');
+            const lid = clip(b.lid, 40) || `${String(b.vid).slice(0, 6)}-0`;
+            const livePath = path;
+            const liveKey = `live:${slug}:${lid}`;
+            const livePayload = {
+                slug, title: liveTitle, kind, section, lid, liveUrl: livePath, startedAt: now, lastAt: now,
+            };
+            await Promise.all([
+                Visit.updateOne({ sid: b.sid }, {
+                    $setOnInsert: {
+                        sid: b.sid, vid: b.vid, newVisitor: !!b.nv, startedAt: now, ip,
+                        ...placeOf(req, ip), ...deviceOf(ua),
+                        entry: livePath,
+                    },
+                    $set: {
+                        lastSeen: now, currentPath: livePath, currentTitle: `${liveTitle} (Live)`, endedAt: null,
+                        liveStream: livePayload,
+                        ...(b.u ? { user: clip(b.u, 120) } : {}),
+                    },
+                    $inc: { pageCount: 1 },
+                    $push: { pages: { $each: [{ p: livePath, t: liveTitle, at: now }], $slice: -60 } },
+                }, { upsert: true }),
+                Watch.updateOne({ sid: b.sid, key: liveKey }, {
+                    $setOnInsert: { sid: b.sid, vid: b.vid, key: liveKey, slug, startedAt: now },
+                    $set: {
+                        lastAt: now,
+                        title: liveTitle,
+                        contentType: kind,
+                        kind,
+                        section,
+                        lid,
+                        epTitle: lid,
+                        source: section,
+                        poster: clip(b.poster, 400),
+                    },
+                    $inc: { seconds: 1 },
+                }, { upsert: true }),
+            ]);
+        } else if (b.t === 'live_ping') {
+            const slug = clip(b.slug, 160);
+            const lid = clip(b.lid, 40);
+            const sec = Math.max(0, Math.min(Number(b.sec) || 20, 120));
+            const liveKey = slug && lid ? `live:${slug}:${lid}` : '';
+            await Promise.all([
+                Visit.updateOne({ sid: b.sid }, {
+                    $set: { lastSeen: now, endedAt: null, 'liveStream.lastAt': now, ...(b.u ? { user: clip(b.u, 120) } : {}) },
+                    $inc: { activeSec: active },
+                }),
+                liveKey ? Watch.updateOne({ sid: b.sid, key: liveKey }, {
+                    $set: { lastAt: now },
+                    $inc: { seconds: sec },
+                }) : Promise.resolve(),
+            ]);
+        } else if (b.t === 'live_end') {
+            const slug = clip(b.slug, 160);
+            const lid = clip(b.lid, 40);
+            const sec = Math.max(0, Math.min(Number(b.sec) || 0, 120));
+            const liveKey = slug && lid ? `live:${slug}:${lid}` : '';
+            await Promise.all([
+                Visit.updateOne({ sid: b.sid }, {
+                    $set: { lastSeen: now, endedAt: null, ...(b.path ? { currentPath: path, currentTitle: title } : {}) },
+                    $unset: { liveStream: '' },
+                }),
+                liveKey && sec > 0 ? Watch.updateOne({ sid: b.sid, key: liveKey }, {
+                    $set: { lastAt: now },
+                    $inc: { seconds: sec },
+                }) : Promise.resolve(),
+            ]);
         } else if (b.t === 'ping' || b.t === 'leave') {
             await Visit.updateOne({ sid: b.sid }, {
                 $set: { lastSeen: now, ...(b.t === 'leave' ? { endedAt: now } : { endedAt: null }), ...(b.path ? { currentPath: path, currentTitle: title } : {}) },
@@ -293,7 +377,7 @@ router.get('/summary', async (req, res) => {
     }
 });
 
-const PUBLIC_FIELDS = '-_id sid vid newVisitor startedAt lastSeen endedAt activeSec ip country countryCode region city tz deviceType vendor model browser browserVer os osVer screen lang ref refDomain utmSource utmMedium utmCampaign user entry currentPath currentTitle pageCount pages';
+const PUBLIC_FIELDS = '-_id sid vid newVisitor startedAt lastSeen endedAt activeSec ip country countryCode region city tz deviceType vendor model browser browserVer os osVer screen lang ref refDomain utmSource utmMedium utmCampaign user entry currentPath currentTitle liveStream pageCount pages';
 
 router.get('/live', async (_req, res) => {
     try {
@@ -311,10 +395,21 @@ router.get('/live', async (_req, res) => {
         const perMinute = Array.from({ length: 30 }, (_, i) => recent.find((r) => r._id === 29 - i)?.views || 0);
         // What each of them is playing in AnchorHD right now (heard from in the last 90 s).
         const playing = await Watch.find({ sid: { $in: visits.map((v) => v.sid) }, lastAt: { $gte: new Date(now - ONLINE_MS) } })
-            .select('-_id sid slug title season episode epTitle seconds maxPos duration lastAt').lean();
+            .select('-_id sid slug title contentType kind section lid season episode epTitle seconds maxPos duration lastAt').lean();
         const bySid = new Map(playing.map((w) => [w.sid, w]));
-        res.json({ success: true, generatedAt: new Date(now), online: visits.length, watching: playing.length,
-            visits: visits.map((v) => ({ ...v, pages: v.pages.slice(-15), playing: bySid.get(v.sid) || null })), perMinute });
+        const enrichedVisits = visits.map((v) => ({ ...v, pages: v.pages.slice(-15), playing: bySid.get(v.sid) || null }));
+        const liveViewers = enrichedVisits.filter((v) => v.liveStream?.title && (!v.liveStream.lastAt || (now - new Date(v.liveStream.lastAt).getTime()) <= ONLINE_MS * 2));
+        res.json({
+            success: true,
+            generatedAt: new Date(now),
+            online: visits.length,
+            watching: playing.length,
+            liveTvWatching: liveViewers.filter((v) => v.liveStream.kind === 'live_tv').length,
+            liveSportsWatching: liveViewers.filter((v) => v.liveStream.kind !== 'live_tv').length,
+            liveViewers,
+            visits: enrichedVisits,
+            perMinute,
+        });
     } catch (e) {
         res.status(500).json({ success: false, message: e.message });
     }
@@ -329,11 +424,15 @@ router.get('/sessions', async (req, res) => {
         if (req.query.device) q.deviceType = String(req.query.device).slice(0, 20);
         if (req.query.q) {
             const rx = new RegExp(String(req.query.q).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').slice(0, 60), 'i');
-            q.$or = [{ city: rx }, { country: rx }, { ip: rx }, { 'pages.p': rx }, { 'pages.t': rx }, { refDomain: rx }, { user: rx }, { model: rx }];
+            q.$or = [
+                { city: rx }, { country: rx }, { ip: rx }, { 'pages.p': rx }, { 'pages.t': rx },
+                { refDomain: rx }, { user: rx }, { model: rx }, { vid: rx },
+                { 'liveStream.title': rx }, { 'liveStream.lid': rx }, { 'liveStream.liveUrl': rx },
+            ];
         }
         const visits = await Visit.find(q).sort({ startedAt: -1 }).limit(limit).select(PUBLIC_FIELDS).lean();
         const watched = await Watch.find({ sid: { $in: visits.map((v) => v.sid) } }).sort({ startedAt: 1 })
-            .select('-_id sid slug title season episode epTitle seconds maxPos duration startedAt').lean();
+            .select('-_id sid slug title contentType section lid season episode epTitle seconds maxPos duration startedAt').lean();
         const bySid = new Map();
         for (const w of watched) (bySid.get(w.sid) || bySid.set(w.sid, []).get(w.sid)).push(w);
         res.json({ success: true, visits: visits.map((v) => ({ ...v, watched: bySid.get(v.sid) || [] })), next: visits.length === limit ? visits[visits.length - 1].startedAt : null });
@@ -352,7 +451,7 @@ router.get('/watch', async (req, res) => {
         const today = istDayStart(now);
         const from = new Date(today.getTime() - (days - 1) * 86400e3);
         const tz = '+05:30';
-        const [[f], watchingNow] = await Promise.all([
+        const [[f], watchingNow, recentLiveClicks] = await Promise.all([
             Watch.aggregate([
                 { $match: { startedAt: { $gte: from } } },
                 { $facet: {
@@ -377,6 +476,14 @@ router.get('/watch', async (req, res) => {
                 } },
             ]),
             Watch.countDocuments({ lastAt: { $gte: new Date(now - ONLINE_MS) } }),
+            Watch.aggregate([
+                { $match: { startedAt: { $gte: from }, contentType: { $in: ['live_tv', 'live_sports'] } } },
+                { $sort: { lastAt: -1 } },
+                { $limit: 60 },
+                { $lookup: { from: Visit.collection.name, localField: 'sid', foreignField: 'sid', as: 'v',
+                    pipeline: [{ $project: { _id: 0, city: 1, region: 1, country: 1, countryCode: 1, deviceType: 1, vendor: 1, model: 1, browser: 1, os: 1, user: 1 } }] } },
+                { $project: { _id: 0, vid: 1, slug: 1, title: 1, contentType: 1, section: 1, lid: 1, epTitle: 1, seconds: 1, startedAt: 1, lastAt: 1, visit: { $first: '$v' } } },
+            ]),
         ]);
         const byDay = new Map(f.daily.map((d) => [d.day, d]));
         const daily = Array.from({ length: days }, (_, i) => {
@@ -385,7 +492,7 @@ router.get('/watch', async (req, res) => {
         });
         res.json({ success: true, days, watchingNow,
             totals: f.totals[0] || { seconds: 0, plays: 0, viewers: 0, titles: 0 },
-            today: f.today[0] || { seconds: 0, plays: 0, viewers: 0 }, daily, titles: f.titles });
+            today: f.today[0] || { seconds: 0, plays: 0, viewers: 0 }, daily, titles: f.titles, recentLiveClicks });
     } catch (e) {
         res.status(500).json({ success: false, message: e.message });
     }
@@ -411,7 +518,7 @@ router.get('/watch/title', async (req, res) => {
                 { $match: match }, { $sort: { lastAt: -1 } }, { $limit: 60 },
                 { $lookup: { from: Visit.collection.name, localField: 'sid', foreignField: 'sid', as: 'v',
                     pipeline: [{ $project: { _id: 0, city: 1, region: 1, country: 1, countryCode: 1, deviceType: 1, vendor: 1, model: 1, browser: 1, os: 1, user: 1, refDomain: 1, utmSource: 1 } }] } },
-                { $project: { _id: 0, vid: 1, season: 1, episode: 1, epTitle: 1, seconds: 1, maxPos: 1, duration: 1, source: 1, startedAt: 1, lastAt: 1, visit: { $first: '$v' } } },
+                { $project: { _id: 0, vid: 1, lid: 1, contentType: 1, section: 1, season: 1, episode: 1, epTitle: 1, seconds: 1, maxPos: 1, duration: 1, source: 1, startedAt: 1, lastAt: 1, visit: { $first: '$v' } } },
             ]),
         ]);
         res.json({ success: true, slug, episodes, recent });
