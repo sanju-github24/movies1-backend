@@ -15,6 +15,7 @@ import {
   securityHeadersMiddleware,
 } from '../utils/httpHardening.js';
 import analyticsRouter from '../routes/analyticsRoutes.js';
+import { orderedPlayableServers } from '../routes/hdhubRoutes.js';
 import {
   parseByteRange,
   planChunkWindow,
@@ -323,4 +324,19 @@ test('MusicChunkCache stores chunks, enforces maxBytes LRU eviction, and respect
   assert.equal(cache.get('u1', 6, 11, 140), null);
   // TTL expiry check
   assert.equal(cache.get('u1', 0, 5, 2000), null);
+});
+
+test('orderedPlayableServers prioritizes fast FSLv2/R2/PixelDrain over slow FSL and filters unplayable hosts', () => {
+  const picked = orderedPlayableServers([
+    { name: 'FSL Server', url: 'https://fsl.gigabytes.click/movie.mkv' },
+    { name: 'HubCloud File', url: 'https://gpdl2.hubcdn.fans/movie.mkv' },
+    { name: 'Buzz Server', url: 'https://buzz.example/movie.mkv' },
+    { name: 'FSLv2 Server', url: 'https://cdn.fslv2.example/movie.mkv' },
+    { name: 'PixelDrain', url: 'https://pixeldrain.dev/api/file/abc' },
+    { name: 'Direct DL', url: 'https://pub-123.r2.dev/movie.mkv' },
+  ]);
+  assert.deepEqual(
+    picked.map((s) => s.name),
+    ['FSLv2 Server', 'Direct DL', 'PixelDrain', 'FSL Server'],
+  );
 });
