@@ -603,9 +603,10 @@ router.get('/title', async (req, res) => {
     const ep = type === 'tv' ? String(Math.max(1, parseInt(req.query.ep, 10) || 1)) : '';
     const tmdb = /^\d{1,9}$/.test(String(req.query.tmdb || '')) ? String(req.query.tmdb) : '';
     const title = String(req.query.title || '').slice(0, 200);
+    const forceRefresh = req.query.refresh === '1' || req.query.forceRefresh === '1';
     if (!tmdb && !title) return res.status(400).json({ error: 'tmdb or title is required', streams: [] });
     try {
-        const value = await resolveMbHlsTitle({ tmdb, title, year: Number(req.query.year) || 0, type, se, ep });
+        const value = await resolveMbHlsTitle({ tmdb, title, year: Number(req.query.year) || 0, type, se, ep, forceRefresh });
         res.json(value);
     } catch (e) {
         res.status(502).json({ error: `MoviBox is not answering: ${e.message}`, streams: [] });
@@ -621,7 +622,7 @@ function playlistHeaders(res) {
 }
 const live = (key, res) => {
     const s = streams.get(key);
-    if (!s || Date.now() > s.expMs - 600e3) { res.status(410).send('Open the title again'); return null; }
+    if (!s || Date.now() > s.expMs - 120e3) { res.status(410).send('Open the title again'); return null; }
     return s;
 };
 const iso2 = { hin: 'hi', tam: 'ta', tel: 'te', kan: 'kn', mal: 'ml', eng: 'en', ben: 'bn', mar: 'mr', pan: 'pa', guj: 'gu', urd: 'ur' };

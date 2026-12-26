@@ -488,7 +488,7 @@ export async function resolveCastle({
     if (streamHit) return streamHit;
   }
 
-  return singleFlight(`castle:flight:${streamKey}`, async () => {
+  return singleFlight(`castle:flight:${streamKey}${forceRefresh ? ':r' : ''}`, async () => {
     let fromCache = false;
     let isPinned = false;
     let mappingDoc = null;
@@ -679,9 +679,12 @@ export async function revalidateCastleDoc(doc) {
 // Returns { ok, title, movieId, languages, servers:[{label,url,kind:'hls'}] }.
 export const resolve = async (req, res) => {
   try {
-    const { title, year, movieId, lang, season, episode, type, tmdb } = req.query;
+    const { title, year, movieId, lang, season, episode, type, tmdb, refresh, forceRefresh } = req.query;
     if (!movieId && !title && !tmdb) return res.status(400).json({ error: 'title, tmdb or movieId required' });
-    const out = await resolveCastle({ tmdbId: tmdb, title, year, type, season, episode, movieId, lang });
+    const out = await resolveCastle({
+      tmdbId: tmdb, title, year, type, season, episode, movieId, lang,
+      forceRefresh: refresh === '1' || forceRefresh === '1',
+    });
     res.set('Cache-Control', 'no-store'); // auth_key/expire URLs are short-lived
     res.json(out);
   } catch (err) {

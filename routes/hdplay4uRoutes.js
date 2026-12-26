@@ -352,8 +352,8 @@ function labelForHeight(height, attrs = {}) {
   return stable || 'Auto';
 }
 
-async function parseMasterPlaylist(masterUrl) {
-  const cached = masterCache.get(masterUrl);
+async function parseMasterPlaylist(masterUrl, forceRefresh = false) {
+  const cached = !forceRefresh ? masterCache.get(masterUrl) : null;
   if (cached) return cached;
 
   const root = baseUrl();
@@ -591,10 +591,13 @@ export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', ye
 
     // Check L1 / MongoDB ProviderMapping FIRST (even before TMDB lookup) so pinned/ok titles are instant
     let mappingDoc = null;
-    if (!forceRefresh && (tmdbId || cleanImdb || title)) {
-      mappingDoc = await getMapping({ tmdbId, imdbId: cleanImdb, title, year: reqYear, type: reqMapType, provider: 'hdplay4u' });
-      if (mappingDoc?.status === 'negative' && !cleanImdb) {
-        return { ok: false, provider: 'hdplay4u', reason: 'not_found', cached: true, servers: [], streams: [], languages: [], qualities: [] };
+    if (tmdbId || cleanImdb || title) {
+      const hitDoc = await getMapping({ tmdbId, imdbId: cleanImdb, title, year: reqYear, type: reqMapType, provider: 'hdplay4u' });
+      if (hitDoc && (!forceRefresh || hitDoc.status === 'pinned')) {
+        mappingDoc = hitDoc;
+        if (mappingDoc.status === 'negative' && !cleanImdb) {
+          return { ok: false, provider: 'hdplay4u', reason: 'not_found', cached: true, servers: [], streams: [], languages: [], qualities: [] };
+        }
       }
     }
 
@@ -856,7 +859,7 @@ export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', ye
     }
 
     const detailedStreams = await Promise.all(rawStreams.map(async (s) => {
-      const parsed = await parseMasterPlaylist(s.masterUrl);
+      const parsed = await parseMasterPlaylist(s.masterUrl, forceRefresh);
       const languages = mergeLanguages(s.languages, parsed.audioTracks);
       const qualities = mergeQualities(s.qualities, parsed.variants);
       return {
@@ -959,7 +962,7 @@ export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', ye
     return out;
   };
 
-  const baseResult = await singleFlight(`hdplay4u:${key}`, resolveCore);
+  const baseResult = await singleFlight(`hdplay4u:${key}${forceRefresh ? ':r' : ''}`, resolveCore);
   return formatResolveResponse(baseResult, { proxyBase, lang, quality });
 }
 
@@ -1081,6 +1084,7 @@ router.get('/resolve', async (req, res) => {
     const episode = req.query.episode || req.query.ep || req.query.e || 1;
     const lang = String(req.query.lang || '').trim();
     const quality = String(req.query.quality || '').trim();
+    const forceRefresh = req.query.refresh === '1' || req.query.forceRefresh === '1';
 
     if (!imdbId && !tmdbId && !title) {
       return res.status(400).json({ ok: false, error: 'imdb, tmdb, or title query parameter is required' });
@@ -1097,6 +1101,7 @@ router.get('/resolve', async (req, res) => {
       lang,
       quality,
       proxyBase: proxyBaseOf(req),
+      forceRefresh,
     });
     res.set('Cache-Control', 'no-store');
     res.json(out);
