@@ -12,9 +12,9 @@ import express from 'express';
 import mongoose from 'mongoose';
 import { requireAdmin, emailFrom } from './serverOrderRoutes.js';
 
-export const SERVER_KEYS = ['own', 'castle', 'moviebox', 'hdplay4u', 'languages', 'singularity', 'bingr', 'filmu'];
-// Built-in order — Castle first, then MoviBox, then HDPlay4u.
-const DEFAULT_ORDER = ['own', 'castle', 'moviebox', 'hdplay4u', 'languages', 'singularity', 'bingr', 'filmu'];
+export const SERVER_KEYS = ['own', 'hdplay4u', 'moviebox', 'castle', 'languages', 'singularity', 'bingr', 'filmu'];
+// Built-in order — HDPlay4u first, then MoviBox, then Castle.
+const DEFAULT_ORDER = ['own', 'hdplay4u', 'moviebox', 'castle', 'languages', 'singularity', 'bingr', 'filmu'];
 
 const schema = new mongoose.Schema({
   _id: { type: String, default: 'anchorServers' },
