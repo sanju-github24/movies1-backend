@@ -77,6 +77,7 @@ const watchSchema = new mongoose.Schema({
     slug: { type: String, index: true }, title: String, contentType: String,
     kind: String, section: String, lid: String,
     season: Number, episode: Number, epTitle: String, tmdbId: String, poster: String, source: String,
+    audioLang: String, audioLabel: String,
     startedAt: Date, lastAt: { type: Date, index: true },
     seconds: { type: Number, default: 0 }, maxPos: { type: Number, default: 0 }, duration: Number,
 }, { versionKey: false });
@@ -197,6 +198,8 @@ async function record(req) {
                     $set: {
                         lastAt: now, title: clip(b.title, 200), contentType: b.type === 'tv' ? 'tv' : 'movie',
                         epTitle: clip(b.epTitle, 200), tmdbId: clip(b.tmdbId, 20), poster: clip(b.poster, 400), source: clip(b.source, 80),
+                        ...(b.audioLang ? { audioLang: clip(b.audioLang, 24) } : {}),
+                        ...(b.audioLabel ? { audioLabel: clip(b.audioLabel, 32) } : {}),
                         ...(dur ? { duration: dur } : {}),
                     },
                     $inc: { seconds: sec },
@@ -395,7 +398,7 @@ router.get('/live', async (_req, res) => {
         const perMinute = Array.from({ length: 30 }, (_, i) => recent.find((r) => r._id === 29 - i)?.views || 0);
         // What each of them is playing in AnchorHD right now (heard from in the last 90 s).
         const playing = await Watch.find({ sid: { $in: visits.map((v) => v.sid) }, lastAt: { $gte: new Date(now - ONLINE_MS) } })
-            .select('-_id sid slug title contentType kind section lid season episode epTitle seconds maxPos duration lastAt').lean();
+            .select('-_id sid slug title contentType kind section lid season episode epTitle audioLang audioLabel seconds maxPos duration lastAt').lean();
         const bySid = new Map(playing.map((w) => [w.sid, w]));
         const enrichedVisits = visits.map((v) => ({ ...v, pages: v.pages.slice(-15), playing: bySid.get(v.sid) || null }));
         const liveViewers = enrichedVisits.filter((v) => v.liveStream?.title && (!v.liveStream.lastAt || (now - new Date(v.liveStream.lastAt).getTime()) <= ONLINE_MS * 2));
@@ -432,7 +435,7 @@ router.get('/sessions', async (req, res) => {
         }
         const visits = await Visit.find(q).sort({ startedAt: -1 }).limit(limit).select(PUBLIC_FIELDS).lean();
         const watched = await Watch.find({ sid: { $in: visits.map((v) => v.sid) } }).sort({ startedAt: 1 })
-            .select('-_id sid slug title contentType section lid season episode epTitle seconds maxPos duration startedAt').lean();
+            .select('-_id sid slug title contentType section lid season episode epTitle audioLang audioLabel seconds maxPos duration startedAt').lean();
         const bySid = new Map();
         for (const w of watched) (bySid.get(w.sid) || bySid.set(w.sid, []).get(w.sid)).push(w);
         res.json({ success: true, visits: visits.map((v) => ({ ...v, watched: bySid.get(v.sid) || [] })), next: visits.length === limit ? visits[visits.length - 1].startedAt : null });
@@ -466,9 +469,10 @@ router.get('/watch', async (req, res) => {
                         { $sort: { lastAt: 1 } },
                         { $group: { _id: '$slug', title: { $last: '$title' }, poster: { $last: '$poster' }, contentType: { $last: '$contentType' },
                             viewers: { $addToSet: '$vid' }, plays: { $sum: 1 }, seconds: { $sum: '$seconds' }, finished: { $sum: finishedExpr },
-                            episodes: { $addToSet: '$key' }, lastAt: { $max: '$lastAt' } } },
+                            episodes: { $addToSet: '$key' }, languages: { $addToSet: '$audioLabel' }, lastAt: { $max: '$lastAt' } } },
                         { $project: { _id: 0, slug: '$_id', title: 1, poster: 1, contentType: 1, plays: 1, seconds: 1, lastAt: 1,
                             viewers: { $size: '$viewers' }, episodes: { $size: '$episodes' },
+                            languages: { $filter: { input: '$languages', as: 'l', cond: { $and: [{ $ne: ['$$l', null] }, { $ne: ['$$l', ''] }] } } },
                             completion: { $round: [{ $multiply: [{ $divide: ['$finished', '$plays'] }, 100] }, 0] } } },
                         { $addFields: { avgPerViewer: { $round: [{ $divide: ['$seconds', { $max: ['$viewers', 1] }] }, 0] } } },
                         { $sort: { viewers: -1, seconds: -1 } }, { $limit: 60 },
@@ -518,7 +522,7 @@ router.get('/watch/title', async (req, res) => {
                 { $match: match }, { $sort: { lastAt: -1 } }, { $limit: 60 },
                 { $lookup: { from: Visit.collection.name, localField: 'sid', foreignField: 'sid', as: 'v',
                     pipeline: [{ $project: { _id: 0, city: 1, region: 1, country: 1, countryCode: 1, deviceType: 1, vendor: 1, model: 1, browser: 1, os: 1, user: 1, refDomain: 1, utmSource: 1 } }] } },
-                { $project: { _id: 0, vid: 1, lid: 1, contentType: 1, section: 1, season: 1, episode: 1, epTitle: 1, seconds: 1, maxPos: 1, duration: 1, source: 1, startedAt: 1, lastAt: 1, visit: { $first: '$v' } } },
+                { $project: { _id: 0, vid: 1, lid: 1, contentType: 1, section: 1, season: 1, episode: 1, epTitle: 1, audioLang: 1, audioLabel: 1, seconds: 1, maxPos: 1, duration: 1, source: 1, startedAt: 1, lastAt: 1, visit: { $first: '$v' } } },
             ]),
         ]);
         res.json({ success: true, slug, episodes, recent });
