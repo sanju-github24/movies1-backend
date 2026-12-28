@@ -36,13 +36,13 @@ const router = express.Router();
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
 const DEFAULT_SEAL_KEY = 'pa4u-stream-seal-v1';
 const UNLOCK_PEPPER = 'f7329be5140bfa12d1865b74cb5b39a310bf83344e86a977dce89065d549f926';
-const RESOLVE_TTL_MS = 15 * 60_000;
-const MASTER_TTL_MS = 15 * 60_000;
+const RESOLVE_TTL_MS = 8 * 60_000;
+const MASTER_TTL_MS = 8 * 60_000;
 const TMDB_TTL_MS = 24 * 3600_000;
 const MAX_PLAYLIST_BYTES = 4 * 1024 * 1024;
 
 const baseUrl = () => {
-  try { return domainOf('hdplay4u'); } catch { return (process.env.HDPLAY4U_BASE || 'https://hdplay4u.tv').replace(/\/+$/, ''); }
+  try { return domainOf('hdplay4u'); } catch { return (process.env.HDPLAY4U_BASE || 'https://hdplay4u.net').replace(/\/+$/, ''); }
 };
 
 class TtlMap {
@@ -228,7 +228,11 @@ async function lookupTmdbMeta({ tmdbId, type }) {
 }
 
 async function fetchSiteText(pathOrUrl, timeoutMs = 15000) {
-  const root = baseUrl();
+  const rawRoot = baseUrl();
+  const refParam = String(req.query.ref || '').trim();
+  const root = /^https?:\/\/[^/]*hdplay4u\.[a-z]+/i.test(refParam)
+    ? (() => { try { return new URL(refParam).origin; } catch { return rawRoot; } })()
+    : rawRoot;
   const target = /^https?:\/\//i.test(pathOrUrl) ? pathOrUrl : `${root}${pathOrUrl.startsWith('/') ? '' : '/'}${pathOrUrl}`;
   const r = await fetch(target, {
     headers: { 'User-Agent': UA, Referer: `${root}/`, Accept: 'text/html,application/json,*/*' },
@@ -249,7 +253,11 @@ async function searchSite({ q = '', type = '', lang = '', genre = '', industry =
   params.set('page', String(Math.max(1, Number(page) || 1)));
   params.set('per_page', String(Math.min(50, Math.max(1, Number(perPage) || 30))));
 
-  const root = baseUrl();
+  const rawRoot = baseUrl();
+  const refParam = String(req.query.ref || '').trim();
+  const root = /^https?:\/\/[^/]*hdplay4u\.[a-z]+/i.test(refParam)
+    ? (() => { try { return new URL(refParam).origin; } catch { return rawRoot; } })()
+    : rawRoot;
   const r = await fetch(`${root}/api/search.php?${params}`, {
     headers: { 'User-Agent': UA, Referer: `${root}/`, Accept: 'application/json' },
     signal: AbortSignal.timeout(12000),
@@ -356,7 +364,11 @@ async function parseMasterPlaylist(masterUrl, forceRefresh = false) {
   const cached = !forceRefresh ? masterCache.get(masterUrl) : null;
   if (cached) return cached;
 
-  const root = baseUrl();
+  const rawRoot = baseUrl();
+  const refParam = String(req.query.ref || '').trim();
+  const root = /^https?:\/\/[^/]*hdplay4u\.[a-z]+/i.test(refParam)
+    ? (() => { try { return new URL(refParam).origin; } catch { return rawRoot; } })()
+    : rawRoot;
   let text = '';
   let finalUrl = masterUrl;
   try {
@@ -533,21 +545,31 @@ export async function revalidateHdplay4uDoc(doc) {
     year: doc.matchedYear,
     type: doc.type,
   });
-  if (match?.watch) {
+  let watchPath = match?.watch ? String(match.watch).replace(/\/s-\d+\/ep-\d+$/i, '') : '';
+  if (!watchPath && /^tt\d+$/i.test(doc.keys?.imdbId || '')) {
+    const directPath = doc.type === 'tv'
+      ? `/series/${encodeURIComponent(doc.keys.imdbId)}/s-01/ep-01`
+      : `/watch/${encodeURIComponent(doc.keys.imdbId)}`;
+    const directRes = await fetchSiteText(directPath).catch(() => null);
+    if (directRes?.ok && directRes.text.includes('__PA_PLAY__')) {
+      watchPath = directPath.replace(/\/s-\d+\/ep-\d+$/i, '');
+    }
+  }
+  if (watchPath) {
     await saveMapping({
-      tmdbId: doc.tmdbId || match.tmdb_id || null,
-      title: doc.matchedTitle || match.title,
-      year: doc.matchedYear || yearOf(match.year) || 0,
+      tmdbId: doc.tmdbId || match?.tmdb_id || null,
+      title: doc.matchedTitle || match?.title || '',
+      year: doc.matchedYear || yearOf(match?.year) || 0,
       type: doc.type,
       provider: 'hdplay4u',
       keys: {
-        imdbId: match.imdb_id || doc.keys?.imdbId || '',
-        watchPath: String(match.watch).replace(/\/s-\d+\/ep-\d+$/i, ''),
-        languages: Array.isArray(match.langs) ? match.langs : (doc.keys?.languages || []),
-        qualities: Array.isArray(match.qualities) ? match.qualities : (doc.keys?.qualities || []),
+        imdbId: match?.imdb_id || doc.keys?.imdbId || '',
+        watchPath,
+        languages: Array.isArray(match?.langs) ? match.langs : (doc.keys?.languages || []),
+        qualities: Array.isArray(match?.qualities) ? match.qualities : (doc.keys?.qualities || []),
       },
-      matchedTitle: match.title || doc.matchedTitle,
-      matchedYear: yearOf(match.year) || doc.matchedYear || null,
+      matchedTitle: match?.title || doc.matchedTitle || '',
+      matchedYear: yearOf(match?.year) || doc.matchedYear || null,
       matchScore: 1,
       source: 'search',
       status: 'ok',
@@ -587,7 +609,11 @@ export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', ye
 
     const reqYear = yearOf(year);
     const reqMapType = normType === 'tv' ? 'tv' : 'movie';
-    const root = baseUrl();
+    const rawRoot = baseUrl();
+  const refParam = String(req.query.ref || '').trim();
+  const root = /^https?:\/\/[^/]*hdplay4u\.[a-z]+/i.test(refParam)
+    ? (() => { try { return new URL(refParam).origin; } catch { return rawRoot; } })()
+    : rawRoot;
 
     // Check L1 / MongoDB ProviderMapping FIRST (even before TMDB lookup) so pinned/ok titles are instant
     let mappingDoc = null;
@@ -602,6 +628,7 @@ export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', ye
     }
 
     const isPinned = mappingDoc?.status === 'pinned';
+    const hasUsablePath = Boolean(mappingDoc && (mappingDoc.status === 'pinned' || mappingDoc.status === 'ok' || mappingDoc.status === 'stale') && (mappingDoc.keys?.watchPath || mappingDoc.keys?.imdbId));
     const fromCache = Boolean(mappingDoc && (mappingDoc.status === 'pinned' || mappingDoc.status === 'ok') && (mappingDoc.keys?.watchPath || mappingDoc.keys?.imdbId));
 
     // Only hit TMDB when no cached/pinned mapping exists and we lack IMDb/title context
@@ -646,7 +673,7 @@ export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', ye
     let usedMappedHit = false;
     let seriesSnap = null;
     try {
-      const mappedPath = fromCache ? pathFromMapping() : '';
+      const mappedPath = hasUsablePath ? pathFromMapping() : '';
       if (mappedPath) {
         if (mapType === 'tv' && !forceRefresh) {
           const baseSeriesPath = mappedPath.replace(/\/s-\d+\/ep-\d+$/i, '');
@@ -733,6 +760,7 @@ export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', ye
     const paSeries = seriesSnap ? seriesSnap.paSeries : extractWindowJson(html, '__PA_SERIES__');
     const paSkip = seriesSnap ? seriesSnap.paSkip : extractWindowJson(html, '__PA_SKIP__');
     const resolvedPageUrl = seriesSnap ? seriesSnap.pageUrl : pageRes.url;
+    const effectiveRoot = (() => { try { return new URL(resolvedPageUrl).origin; } catch { return root; } })();
 
     if (!paPlay?.item) {
       const empty = { ok: false, provider: 'hdplay4u', reason: 'no_payload', servers: [], streams: [], languages: [], qualities: [] };
@@ -832,9 +860,9 @@ export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', ye
           versionSlug: s.version_slug || '',
           printName: s.print_name || paPlay.item.print_name || '',
           hasImax: Boolean(s.has_imax),
-          masterUrl: absolutize(masterUrl, root),
-          thumbsVttUrl: absolutize(unsealUrl(s.thumbs_vtt_url, sealKey), root),
-          thumbsSpriteUrl: absolutize(unsealUrl(s.thumbs_sprite_url, sealKey), root),
+          masterUrl: absolutize(masterUrl, effectiveRoot),
+          thumbsVttUrl: absolutize(unsealUrl(s.thumbs_vtt_url, sealKey), effectiveRoot),
+          thumbsSpriteUrl: absolutize(unsealUrl(s.thumbs_sprite_url, sealKey), effectiveRoot),
           languages: Array.isArray(s.languages) ? s.languages : (paPlay.item.languages || []),
           qualities: Array.isArray(s.qualities) ? s.qualities : (paPlay.item.qualities || []),
         });
@@ -849,9 +877,9 @@ export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', ye
           versionSlug: '',
           printName: '',
           hasImax: false,
-          masterUrl: absolutize(masterUrl, root),
-          thumbsVttUrl: absolutize(unsealUrl(episodeRecord.thumbs_vtt, sealKey), root),
-          thumbsSpriteUrl: absolutize(unsealUrl(episodeRecord.thumbs_sprite, sealKey), root),
+          masterUrl: absolutize(masterUrl, effectiveRoot),
+          thumbsVttUrl: absolutize(unsealUrl(episodeRecord.thumbs_vtt, sealKey), effectiveRoot),
+          thumbsSpriteUrl: absolutize(unsealUrl(episodeRecord.thumbs_sprite, sealKey), effectiveRoot),
           languages: Array.isArray(episodeRecord.languages) ? episodeRecord.languages : [],
           qualities: Array.isArray(episodeRecord.qualities) ? episodeRecord.qualities : [],
         });
@@ -1632,9 +1660,12 @@ router.options(['/proxy', '/master.m3u8', '/playlist.m3u8'], (_req, res) => {
   res.status(204).end();
 });
 
-function rewriteHdplay4uM3u8(rawText, finalUrl, req, root) {
+export function rewriteHdplay4uM3u8(rawText, finalUrl, req, root) {
   const proxy = proxyBaseOf(req);
-  const workerBase = (process.env.HDPLAY4U_SEGMENT_WORKER || 'https://jtv-proxy.sanjusanjay0444.workers.dev/').trim();
+  const segProxy = proxy.replace(/\/master\.m3u8$/, '/proxy');
+  // Do NOT default to jtv-proxy Worker: HDPlay4u CDNs (uprising.best) issue 403 Cloudflare
+  // challenges against Cloudflare Worker IPs, which failed browser playback and marked mappings stale.
+  const workerBase = (process.env.HDPLAY4U_SEGMENT_WORKER || '').trim();
   const isMaster = /#EXT-X-(?:STREAM-INF|MEDIA):/.test(rawText);
   const isSub = req.query.sub === '1';
   const hasByterange = /#EXT-X-BYTERANGE:/i.test(rawText);
@@ -1645,8 +1676,9 @@ function rewriteHdplay4uM3u8(rawText, finalUrl, req, root) {
   const wrapSegment = (u) => {
     try {
       const abs = new URL(u, finalUrl).href;
-      // Offload video/audio segments to Cloudflare Worker so 0 bytes of bulk media traverse VPS/Render
-      if (isSub || !workerBase || hasByterange) return wrapManifest(abs);
+      if (isSub || !workerBase || hasByterange) {
+        return `${segProxy}?url=${encodeURIComponent(abs)}&ref=${encodeURIComponent(`${root}/`)}`;
+      }
       return `${workerBase}?url=${encodeURIComponent(abs)}&ref=${encodeURIComponent(`${root}/`)}`;
     } catch { return u; }
   };
@@ -1667,14 +1699,14 @@ function rewriteHdplay4uM3u8(rawText, finalUrl, req, root) {
 
 function rewriteHdplay4uVtt(rawText, finalUrl, req, root) {
   const proxy = proxyBaseOf(req).replace(/\/master\.m3u8$/, '/proxy');
-  const workerBase = (process.env.HDPLAY4U_SEGMENT_WORKER || 'https://jtv-proxy.sanjusanjay0444.workers.dev/').trim();
+  const workerBase = (process.env.HDPLAY4U_SEGMENT_WORKER || '').trim();
   const wrapThumb = (u) => {
     try {
       const [rawPath, frag] = String(u).split('#');
       const abs = new URL(rawPath.trim(), finalUrl).href;
       const proxied = workerBase
         ? `${workerBase}?url=${encodeURIComponent(abs)}&ref=${encodeURIComponent(`${root}/`)}`
-        : `${proxy}?url=${encodeURIComponent(abs)}`;
+        : `${proxy}?url=${encodeURIComponent(abs)}&ref=${encodeURIComponent(`${root}/`)}`;
       return frag ? `${proxied}#${frag}` : proxied;
     } catch { return u; }
   };
@@ -1711,7 +1743,11 @@ router.get(['/proxy', '/master.m3u8', '/playlist.m3u8'], async (req, res) => {
 
   Object.entries(CORS_HEADERS).forEach(([k, v]) => res.setHeader(k, v));
 
-  const root = baseUrl();
+  const rawRoot = baseUrl();
+  const refParam = String(req.query.ref || '').trim();
+  const root = /^https?:\/\/[^/]*hdplay4u\.[a-z]+/i.test(refParam)
+    ? (() => { try { return new URL(refParam).origin; } catch { return rawRoot; } })()
+    : rawRoot;
   // Serve recently parsed master / VOD playlists immediately from L1 memory
   const cachedRaw = masterRawCache.get(targetUrl);
   if (cachedRaw?.rawText) {
@@ -1780,7 +1816,7 @@ router.get(['/proxy', '/master.m3u8', '/playlist.m3u8'], async (req, res) => {
       }
       const rawText = Buffer.concat(chunks).toString('utf8');
       if (/#EXT-X-(?:STREAM-INF|MEDIA|ENDLIST)/i.test(rawText)) {
-        masterRawCache.set(targetUrl, { rawText, finalUrl }, /#EXT-X-STREAM-INF/i.test(rawText) ? 5 * 60_000 : 2 * 60_000);
+        masterRawCache.set(targetUrl, { rawText, finalUrl }, 2 * 60_000);
       }
       const rewritten = rewriteHdplay4uM3u8(rawText, finalUrl, req, root);
 

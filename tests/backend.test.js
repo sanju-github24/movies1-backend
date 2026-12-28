@@ -36,6 +36,7 @@ import {
   extractMoviesdaDownloadFiles,
   pickFastbytesUrl,
 } from '../routes/moviesdaRoutes.js';
+import { rewriteHdplay4uM3u8 } from '../routes/hdplay4uRoutes.js';
 
 test('formatRuntime formats minutes concisely', () => {
   assert.equal(formatRuntime(119), '1h 59m');
@@ -428,4 +429,19 @@ test('moviesdaRoutes enforces strictly Tamil language and extracts MP4 links cle
     pickFastbytesUrl('<a href="https://download.fastbytes.xyz/download.php?dl=abc&amp;stream=0">Download</a>'),
     'https://download.fastbytes.xyz/download.php?dl=abc&stream=0',
   );
+});
+
+test('rewriteHdplay4uM3u8 routes segments through /api/hdplay4u/proxy instead of blocked jtv-proxy Worker', () => {
+  const playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:4.0,\nhttps://uprising.best/range/seg1.html\n';
+  const mockReq = {
+    headers: { 'x-forwarded-proto': 'https' },
+    protocol: 'https',
+    get: () => 'api.1anchormovies.buzz',
+    baseUrl: '/api/hdplay4u',
+    query: {},
+  };
+  const out = rewriteHdplay4uM3u8(playlist, 'https://uprising.best/range/var.png', mockReq, 'https://hdplay4u.net');
+  assert.match(out, /https:\/\/api\.1anchormovies\.buzz\/api\/hdplay4u\/proxy\?url=/);
+  assert.match(out, /ref=https%3A%2F%2Fhdplay4u\.net%2F/);
+  assert.ok(!out.includes('jtv-proxy.sanjusanjay0444.workers.dev'));
 });
