@@ -55,6 +55,7 @@ import { cleanReleaseName } from './utils/titleNames.js';
 import { gzipResponseMiddleware, securityHeadersMiddleware } from './utils/httpHardening.js';
 import moviboxRouter, { revalidateMovieboxDoc } from './routes/moviboxRoutes.js';
 import india4moviesRouter from './routes/india4moviesRoutes.js';
+import moviesdaRouter from './routes/moviesdaRoutes.js';
 import skipRouter from './routes/skipRoutes.js';
 import subsRouter from './routes/subsRoutes.js';
 import liveNowRouter from './routes/liveNowRoutes.js';
@@ -947,6 +948,7 @@ app.use('/api/hdhub', hdhubRouter);           // more of them, wait pages skippe
 app.use('/api/fresh', freshRouter);           // what has just come out, matched to TMDB
 app.use('/api/movibox', moviboxRouter);       // a title's per-language MPD/MP4 links, by TMDB id or name
 app.use('/api/i4m', india4moviesRouter);      // India4Movies: downloads, and AnchorHD's last fallback
+app.use('/api/moviesda', moviesdaRouter);     // Moviesda: direct Tamil MP4 stream & download for Tamil-only titles
 app.use('/api/live-now', liveNowRouter);      // admin-added lives, and the nightly shows' times
 app.get('/api/cricfy/events', cricfyEvents);  // Cricfy live match events for the /sports page
 app.get('/api/netmirror/:tmdbId', netmirrorResolve);  // NetMirror (net27) top-2 mp4 fallback for the movie player

@@ -27,6 +27,8 @@ export const SITES = {
         test: '/wp-json/wp/v2/posts?per_page=1&_fields=id', looks: /^\s*\[\s*\{\s*"id"/ },
     hdplay4u: { name: 'HDPlay4u', env: 'HDPLAY4U_BASE', fallback: 'https://hdplay4u.tv',
         test: '/api/search.php?q=dark&per_page=1', looks: /"ok"\s*:\s*true/ },
+    moviesda: { name: 'Moviesda', env: 'MOVIESDA_BASE', fallback: 'https://moviesda38.com',
+        test: '/moviesda-tamil-movies-2026/', looks: /moviesda|movie-list-item|tamil-movies/i },
 };
 
 const schema = new mongoose.Schema({

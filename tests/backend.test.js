@@ -28,6 +28,14 @@ import {
   isCamPrintLabel,
   isSafeShotTarget,
 } from '../utils/extractScreenshots.js';
+import {
+  isStrictlyTamilLang,
+  isTamilOnlyRequest,
+  parseMoviesdaListing,
+  parseMoviesdaMoviePage,
+  extractMoviesdaDownloadFiles,
+  pickFastbytesUrl,
+} from '../routes/moviesdaRoutes.js';
 
 test('formatRuntime formats minutes concisely', () => {
   assert.equal(formatRuntime(119), '1h 59m');
@@ -371,4 +379,53 @@ test('extractPostScreenshots extracts CAM/PreDVD shots and ignores WEB-DL and ic
   assert.equal(shots[0].source, 'HDHub4u');
   assert.ok(isSafeShotTarget('https://catbox.moe/shot3.webp'));
   assert.equal(isSafeShotTarget('http://127.0.0.1/secret.png'), null);
+});
+
+test('moviesdaRoutes enforces strictly Tamil language and extracts MP4 links cleanly', () => {
+  assert.equal(isStrictlyTamilLang('Tamil'), true);
+  assert.equal(isStrictlyTamilLang('Tamil, Telugu'), false);
+  assert.equal(isStrictlyTamilLang('Hindi'), false);
+  assert.equal(isStrictlyTamilLang(''), false);
+
+  assert.equal(isTamilOnlyRequest({ original: 'ta', languages: [] }), true);
+  assert.equal(isTamilOnlyRequest({ original: 'ta', languages: ['Tamil'] }), true);
+  assert.equal(isTamilOnlyRequest({ original: 'ta', languages: ['Tamil', 'Hindi'] }), false);
+  assert.equal(isTamilOnlyRequest({ original: 'hi', languages: ['Hindi', 'Tamil'] }), false);
+  assert.equal(isTamilOnlyRequest({ original: '', languages: ['Tamil'] }), true);
+  assert.equal(isTamilOnlyRequest({ original: '', languages: [] }), false);
+
+  const listHtml = `
+    <ul class="movie-lists">
+      <li class="movie-list-item">
+        <a href="/irandu-vaanam-2026-tamil-movie/" class="movie-item">
+          <h3 class="movie-title">Irandu Vaanam (2026)</h3>
+          <span class="movie-source">HQ PreDVD</span>
+        </a>
+      </li>
+    </ul>`;
+  const listed = parseMoviesdaListing(listHtml, 'https://moviesda38.com');
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].title, 'Irandu Vaanam (2026)');
+  assert.equal(listed[0].year, '2026');
+
+  const movieHtml = `
+    <h1>Train (2026) Tamil Movie</h1>
+    <ul class="movie-info">
+      <li><strong>Language:</strong> <span>Tamil</span></li>
+      <li><strong>Quality:</strong> <span>Original HD</span></li>
+    </ul>
+    <div class="f"><a href="/train-original-movie/">Train (Original)</a></div>`;
+  const parsedMovie = parseMoviesdaMoviePage(movieHtml, 'https://moviesda38.com');
+  assert.equal(parsedMovie.tamilOnly, true);
+  assert.equal(parsedMovie.folders[0].url, 'https://moviesda38.com/train-original-movie/');
+
+  const filesHtml = `
+    <div class="folder"><a href="/download/train-720p/">Train 720p HD.mp4</a> File Size: 1.1 GB</div>
+    <div class="folder"><a href="/download/train-1080p/">Train 1080p HD.mp4</a> File Size: 1.9 GB</div>`;
+  const files = extractMoviesdaDownloadFiles(filesHtml, 'https://moviesda38.com', 'Original HD');
+  assert.deepEqual(files.map((f) => f.quality), ['1080p', '720p']);
+  assert.equal(
+    pickFastbytesUrl('<a href="https://download.fastbytes.xyz/download.php?dl=abc&amp;stream=0">Download</a>'),
+    'https://download.fastbytes.xyz/download.php?dl=abc&stream=0',
+  );
 });
