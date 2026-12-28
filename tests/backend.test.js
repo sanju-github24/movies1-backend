@@ -23,6 +23,11 @@ import {
   FIRST_MUSIC_CHUNK_BYTES,
   NEXT_MUSIC_CHUNK_BYTES,
 } from '../utils/musicStreamCache.js';
+import {
+  extractPostScreenshots,
+  isCamPrintLabel,
+  isSafeShotTarget,
+} from '../utils/extractScreenshots.js';
 
 test('formatRuntime formats minutes concisely', () => {
   assert.equal(formatRuntime(119), '1h 59m');
@@ -323,4 +328,47 @@ test('MusicChunkCache stores chunks, enforces maxBytes LRU eviction, and respect
   assert.equal(cache.get('u1', 6, 11, 140), null);
   // TTL expiry check
   assert.equal(cache.get('u1', 0, 5, 2000), null);
+});
+
+test('extractPostScreenshots extracts CAM/PreDVD shots and ignores WEB-DL and icons', () => {
+  const html = `
+    <div class="entry-content">
+      <img src="https://image.tmdb.org/t/p/w500/poster.jpg" alt="Movie Poster" />
+      <img src="https://example.org/wp-content/uploads/telegram-button.png" alt="Join Telegram" />
+      <img src="https://example.org/wp-content/uploads/icon.gif" alt="spinner" />
+      <a href="https://i.ibb.co/full/shot1.jpg"><img src="https://i.ibb.co/thumb/shot1.jpg" width="320" height="180" /></a>
+      <img data-src="https://lookimg.com/images/2026/01/shot2.png" src="https://site.org/spacer.png" />
+      <img src="https://catbox.moe/shot3.webp" />
+    </div>
+  `;
+
+  // WEB-DL titles should yield no CAM screenshots
+  assert.deepEqual(
+    extractPostScreenshots(html, {
+      baseUrl: 'https://new.example.org/movie-2026-web-dl/',
+      source: 'HDHub4u',
+      postTitle: 'Movie (2026) TRUE WEB-DL 1080p',
+    }),
+    [],
+  );
+
+  // PreDVD / HDCAM titles extract lazy images & full-size links while filtering posters/chrome
+  assert.equal(isCamPrintLabel('Movie (2026) HQ PreDVD'), true);
+  const shots = extractPostScreenshots(html, {
+    baseUrl: 'https://new.example.org/movie-2026-predvd/',
+    source: 'HDHub4u',
+    postTitle: 'Movie (2026) HQ PreDVD 1080p',
+  });
+  assert.deepEqual(
+    shots.map((s) => s.url),
+    [
+      'https://i.ibb.co/full/shot1.jpg',
+      'https://lookimg.com/images/2026/01/shot2.png',
+      'https://catbox.moe/shot3.webp',
+    ],
+  );
+  assert.equal(shots[0].print, 'HQ PreDVD');
+  assert.equal(shots[0].source, 'HDHub4u');
+  assert.ok(isSafeShotTarget('https://catbox.moe/shot3.webp'));
+  assert.equal(isSafeShotTarget('http://127.0.0.1/secret.png'), null);
 });

@@ -12,6 +12,7 @@
 
 import express from 'express';
 import * as cheerio from 'cheerio';
+import { extractPostScreenshots } from '../utils/extractScreenshots.js';
 
 const router = express.Router();
 
@@ -65,7 +66,7 @@ export async function searchBollyflix(q) {
 /* The files on a post: each heading that names a quality, with the buttons
    that follow it up to the next heading. */
 export async function getBollyflixPost(url) {
-    return remember(`p:${url}`, 6 * 3600e3, async () => {
+    return remember(`p2:${url}`, 6 * 3600e3, async () => {
         const $ = cheerio.load(await page(url));
         const files = [];
         $('h3, h4, h5, h6').each((_, h) => {
@@ -93,7 +94,14 @@ export async function getBollyflixPost(url) {
                 links,
             });
         });
-        return { title: tidyTitle($('h1').first().text() || $('title').text()), url, files };
+        const title = tidyTitle($('h1').first().text() || $('title').text());
+        const screenshots = extractPostScreenshots($, {
+            baseUrl: url,
+            source: 'BollyFlix',
+            postTitle: title,
+            fileNames: files.map((f) => f.label),
+        });
+        return { title, url, files, screenshots };
     });
 }
 
@@ -118,7 +126,7 @@ router.get('/post', async (req, res) => {
         res.json(await getBollyflixPost(url));
     } catch (e) {
         console.error(`❌ BollyFlix post failed for ${url}: ${e.message}`);
-        res.status(502).json({ error: 'BollyFlix is not answering right now', files: [] });
+        res.status(502).json({ error: 'BollyFlix is not answering right now', files: [], screenshots: [] });
     }
 });
 

@@ -20,6 +20,7 @@ import { currentBase as hdhubBase } from './hdhubRoutes.js';
 import { domainOf, domainEvents } from '../utils/siteDomains.js';
 import { requireAdmin } from './serverOrderRoutes.js';
 import { createMongoAnnouncementStore } from '../utils/telegramNotifier.js';
+import { extractPostScreenshots, isSafeShotTarget, shotRefererFor } from '../utils/extractScreenshots.js';
 
 const router = express.Router();
 
@@ -800,7 +801,7 @@ const cleanName = (n) => String(n || '').replace(/&amp;/g, '&').replace(/&#0?39;
 
 async function topicFiles(href) {
   const hit = filesCache.get(href);
-  if (hit && Date.now() - hit.at < 30 * 60e3) return hit.files;
+  if (hit && Date.now() - hit.at < 30 * 60e3) return { files: hit.files, screenshots: hit.screenshots || [] };
   const r = await fetchRetry(href, () => ({ headers: { 'User-Agent': UA, Accept: 'text/html' }, signal: AbortSignal.timeout(20000) }));
   if (!r.ok) throw new Error(`topic answered ${r.status}`);
   const html = await r.text();
@@ -823,9 +824,16 @@ async function topicFiles(href) {
       if (last && !last.page) last.page = link;
     }
   }
-  filesCache.set(href, { at: Date.now(), files });
+  const pageTitle = (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1]?.replace(/\s+/g, ' ').trim() || href;
+  const screenshots = extractPostScreenshots(html, {
+    baseUrl: href,
+    source: '1TamilMV',
+    postTitle: `${pageTitle} ${href}`,
+    fileNames: files.map((f) => f.name),
+  });
+  filesCache.set(href, { at: Date.now(), files, screenshots });
   if (filesCache.size > 300) filesCache.delete(filesCache.keys().next().value);
-  return files;
+  return { files, screenshots };
 }
 
 /* A title not on the front page: the forum's own search, keeping only the
@@ -882,15 +890,15 @@ router.get('/files', async (req, res) => {
       if (!byTopic.has(tid)) byTopic.set(tid, t);
     }
     const topics = [...byTopic.values()].slice(0, 12);
-    if (!topics.length) return res.json({ files: [] });
-    const lists = await Promise.all(topics.map((t) => topicFiles(t).catch(() => [])));
+    if (!topics.length) return res.json({ files: [], screenshots: [] });
+    const lists = await Promise.all(topics.map((t) => topicFiles(t).catch(() => ({ files: [], screenshots: [] }))));
     /* Once each. A multi-language file is attached to every language's post
        — the same 4K file under the Tamil post and the Malayalam one — so a
        file is known by its torrent's hash, which is the same wherever it is
        posted, and by its name where it has no magnet. */
     const seen = new Set();
     const keyOf = (f) => ((f.magnet || '').match(/btih:([a-z0-9]+)/i) || [])[1]?.toLowerCase() || f.name.toLowerCase().replace(/\s+/g, ' ');
-    const files = lists.flat().filter((f) => {
+    const files = lists.flatMap((x) => x.files || []).filter((f) => {
       if (!f.name) return false;
       const k = keyOf(f), n = f.name.toLowerCase().replace(/\s+/g, ' ');
       if (seen.has(k) || seen.has(n)) return false;
@@ -911,9 +919,15 @@ router.get('/files', async (req, res) => {
         direct: key,
       };
     });
-    res.json({ files });
+    const seenShots = new Set();
+    const screenshots = lists.flatMap((x) => x.screenshots || []).filter((s) => {
+      if (!s?.url || seenShots.has(s.url)) return false;
+      seenShots.add(s.url);
+      return true;
+    }).slice(0, 16);
+    res.json({ files, screenshots });
   } catch (e) {
-    res.status(502).json({ error: e.message, files: [] });
+    res.status(502).json({ error: e.message, files: [], screenshots: [] });
   }
 });
 
@@ -993,6 +1007,36 @@ router.get('/play', async (req, res) => {
   } catch (e) {
     console.warn(`⚠️ Play link not followed: ${e.message}`);
     res.status(502).send('The file host is not answering right now');
+  }
+});
+
+/* Proxy extracted sample screenshots only when direct browser loading hits
+   hotlink/Referer blocking on a source's own domain. */
+router.get('/shot', async (req, res) => {
+  const target = isSafeShotTarget(req.query.url);
+  if (!target) return res.status(400).send('Not an allowed screenshot URL');
+  try {
+    const referer = shotRefererFor(target.href) || target.origin;
+    const upstream = await fetch(target.href, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(12000),
+      headers: {
+        'User-Agent': UA,
+        Accept: 'image/avif,image/webp,image/png,image/jpeg,*/*;q=0.8',
+        Referer: referer,
+      },
+    });
+    if (!upstream.ok) return res.status(upstream.status).send('Screenshot upstream error');
+    const ctype = upstream.headers.get('content-type') || '';
+    if (!/^image\/(jpeg|jpg|png|webp|avif)/i.test(ctype)) {
+      return res.status(415).send('Not a raster screenshot image');
+    }
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    res.set('Content-Type', ctype.split(';')[0]);
+    res.set('Cache-Control', 'public, max-age=86400');
+    res.send(buf);
+  } catch (e) {
+    res.status(502).send('Screenshot unavailable');
   }
 });
 

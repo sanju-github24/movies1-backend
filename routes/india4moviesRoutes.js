@@ -35,6 +35,7 @@ import * as cheerio from 'cheerio';
 import { hdhubServers, playableServer } from './hdhubRoutes.js';
 import { titleNames } from '../utils/titleNames.js';
 import { domainOf } from '../utils/siteDomains.js';
+import { extractPostScreenshots } from '../utils/extractScreenshots.js';
 
 const router = express.Router();
 
@@ -159,7 +160,7 @@ const browserSafe = (s) => /x264|h\.?264|\bavc\b/i.test(s) && /\baac\b/i.test(s)
    text since the button before it — the line that names its language,
    codecs and size ("Download Now | Kannada | HDTC x264 DD2.0 AAC"), or on
    older posts "{Size: 450 MB] … x264". */
-async function postFiles(url) {
+async function postFiles(url, postTitle = '') {
     const html = await get(url);
     const $ = cheerio.load(html);
     const body = $('.entry-content').first();
@@ -198,7 +199,14 @@ async function postFiles(url) {
         }
     };
     walk(root);
-    return { watch, files };
+    const screenshots = extractPostScreenshots($, {
+        baseUrl: url,
+        source: 'India4Movies',
+        postTitle,
+        print: printOf(postTitle),
+        fileNames: files.map((f) => `${f.label} ${f.info}`),
+    });
+    return { watch, files, screenshots };
 }
 
 /* A series' list page: its episodes, each with its own code, and the
@@ -234,34 +242,39 @@ async function seriesEpisodes(post) {
 
 export async function india4moviesFiles(q, year = '', tv = false) {
     // tv: true a series, false a film, 'any' either (a search box that cannot tell).
-    return remember(`f2:${tv === 'any' ? 'any' : tv ? 'tv' : 'movie'}|${q.toLowerCase()}|${year}`, 3 * 3600e3, async () => {
+    return remember(`f3:${tv === 'any' ? 'any' : tv ? 'tv' : 'movie'}|${q.toLowerCase()}|${year}`, 3 * 3600e3, async () => {
         const posts = await findPosts(q, year, tv);
         const read = await Promise.all(posts.map(async (p) => {
             try {
-                const got = await postFiles(p.url);
+                const got = await postFiles(p.url, p.title);
                 return seasonOf(p.title) ? await seriesEpisodes(got) : got;
             } catch (e) {
                 console.warn(`⚠️ India4Movies post not read (${p.url}): ${e.message}`);
-                return { watch: '', files: [] };
+                return { watch: '', files: [], screenshots: [] };
             }
         }));
-        return {
-            posts: posts.map((p, i) => ({ ...p, lang: langOf(p.title), print: printOf(p.title), season: seasonOf(p.title), ...read[i] }))
-                .filter((p) => p.watch || p.files.length),
-        };
+        const mapped = posts.map((p, i) => ({ ...p, lang: langOf(p.title), print: printOf(p.title), season: seasonOf(p.title), ...read[i] }))
+            .filter((p) => p.watch || p.files.length);
+        const seenShots = new Set();
+        const screenshots = mapped.flatMap((p) => p.screenshots || []).filter((s) => {
+            if (!s?.url || seenShots.has(s.url)) return false;
+            seenShots.add(s.url);
+            return true;
+        }).slice(0, 16);
+        return { posts: mapped, screenshots };
     });
 }
 
 router.get('/files', async (req, res) => {
     const q = clean(req.query.q);
     const year = clean(req.query.year).slice(0, 4);
-    if (!q) return res.status(400).json({ error: 'q is required', posts: [] });
+    if (!q) return res.status(400).json({ error: 'q is required', posts: [], screenshots: [] });
     try {
         const type = req.query.type;
         res.json(await india4moviesFiles(q, year, type === 'tv' ? true : type === 'any' ? 'any' : false));
     } catch (e) {
         console.error(`❌ India4Movies failed for "${q}": ${e.message}`);
-        res.status(502).json({ error: 'India4Movies is not answering right now', posts: [] });
+        res.status(502).json({ error: 'India4Movies is not answering right now', posts: [], screenshots: [] });
     }
 });
 

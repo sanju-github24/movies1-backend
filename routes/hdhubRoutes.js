@@ -22,6 +22,7 @@ import express from 'express';
 import * as cheerio from 'cheerio';
 import { titleNames } from '../utils/titleNames.js';
 import { overrideOf, defaultBase } from '../utils/siteDomains.js';
+import { extractPostScreenshots } from '../utils/extractScreenshots.js';
 
 const router = express.Router();
 
@@ -154,7 +155,7 @@ async function direct(link) {
 
 const QUALITY = /\b(480|540|720|1080|2160)p\b|\b4k\b/i;
 
-async function postFiles(url) {
+async function postFiles(url, postTitle = '') {
     const $ = cheerio.load(await get(url));
     const found = [];
     /* A series post lists each episode under its own heading — "EPiSODE 1",
@@ -192,20 +193,28 @@ async function postFiles(url) {
         }));
         files.push(...batch);
     }
-    return files;
+    const screenshots = extractPostScreenshots($, {
+        baseUrl: url,
+        source: 'HDHub4u',
+        postTitle,
+        fileNames: files.map((f) => f.label),
+    });
+    return { files, screenshots };
 }
 
 export async function hdhubFiles(q, year = '', imdb = '') {
-    return remember(`f2:${imdb}|${q.toLowerCase()}|${year}`, 6 * 3600e3, async () => {
+    return remember(`f3:${imdb}|${q.toLowerCase()}|${year}`, 6 * 3600e3, async () => {
         // By IMDb id, else by each name the title goes by ("Fakes (Farzi)").
         let doc = await findPost(q, year, imdb);
         for (const name of titleNames(q)) {
             if (doc || name === q) break;
             doc = await findPost(name, year, '');
         }
-        if (!doc) return { post: null, files: [] };
+        if (!doc) return { post: null, files: [], screenshots: [] };
         const url = await onBase(doc.permalink);
-        return { post: { title: clean(doc.post_title), url }, files: await postFiles(url) };
+        const postTitle = clean(doc.post_title);
+        const { files, screenshots } = await postFiles(url, postTitle);
+        return { post: { title: postTitle, url }, files, screenshots };
     });
 }
 
@@ -218,7 +227,7 @@ router.get('/files', async (req, res) => {
         res.json(await hdhubFiles(q, year, imdb));
     } catch (e) {
         console.error(`❌ HDHub4u failed for "${imdb || q}": ${e.message}`);
-        res.status(502).json({ error: 'HDHub4u is not answering right now', post: null, files: [] });
+        res.status(502).json({ error: 'HDHub4u is not answering right now', post: null, files: [], screenshots: [] });
     }
 });
 
