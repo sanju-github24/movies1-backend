@@ -10,7 +10,7 @@
 
 import express from 'express';
 import * as cheerio from 'cheerio';
-import { domainOf } from '../utils/siteDomains.js';
+import { domainOf, domainEvents } from '../utils/siteDomains.js';
 
 const router = express.Router();
 
@@ -25,6 +25,7 @@ const base = () => domainOf('moviesda').replace(/\/+$/, '');
 const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
 
 const cache = new Map();
+domainEvents.on('change', (site) => { if (site === 'moviesda') cache.clear(); });
 const remember = async (key, ttlMs, fn) => {
     const hit = cache.get(key);
     if (hit && Date.now() - hit.at < ttlMs) return hit.value;
@@ -357,7 +358,7 @@ export async function resolveDirectMp4Url(downloadPageUrl) {
     const safeUrl = isAllowedPlayTarget(downloadPageUrl);
     if (!safeUrl) throw new Error('Invalid Moviesda download URL');
 
-    return remember(`mp4:${safeUrl}`, 45 * 60e3, async () => {
+    return remember(`mp4:${safeUrl}`, 2 * 3600e3, async () => {
         const d1 = await getHtml(safeUrl, base());
         const $1 = cheerio.load(d1.html);
         const hop1 = $1('a[href*="kollyview"], a[href*="/open/file/"]').first().attr('href')
@@ -441,7 +442,12 @@ router.get('/resolve', async (req, res) => {
                 const { meta, files } = await collectDownloadFiles(hit.url, { tv, season, episode });
                 if (!meta.tamilOnly || !files.length) return { matched: null, streams: [] };
 
-                const streams = files.slice(0, 6).map((f) => ({
+                const topFiles = files.slice(0, 6);
+                // Pre-resolve the top 2 qualities in parallel so playback & Back/Resume start immediately.
+                const directUrls = await Promise.all(
+                    topFiles.slice(0, 2).map((f) => resolveDirectMp4Url(f.downloadUrl).catch(() => '')),
+                );
+                const streams = topFiles.map((f, idx) => ({
                     name: `Moviesda • Tamil ${f.quality || 'HD'}${f.print ? ` · ${f.print}` : ''}`.replace(/\s+/g, ' ').trim(),
                     fileName: f.name,
                     quality: f.quality || 'HD',
@@ -449,6 +455,7 @@ router.get('/resolve', async (req, res) => {
                     print: f.print,
                     lang: 'Tamil',
                     playPath: `/api/moviesda/play?url=${encodeURIComponent(f.downloadUrl)}`,
+                    ...(directUrls[idx] ? { directUrl: directUrls[idx] } : {}),
                 }));
                 return {
                     matched: {
