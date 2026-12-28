@@ -53,7 +53,7 @@ import freshRouter, { freshItems, setFreshNotifier } from './routes/freshRoutes.
 import { createNotificationsModule } from './routes/notificationsRoutes.js';
 import { cleanReleaseName } from './utils/titleNames.js';
 import { gzipResponseMiddleware, securityHeadersMiddleware } from './utils/httpHardening.js';
-import moviboxRouter, { revalidateMovieboxDoc } from './routes/moviboxRoutes.js';
+import moviboxRouter, { revalidateMovieboxDoc, syncLatestMoviebox, setMovieboxNotifier } from './routes/moviboxRoutes.js';
 import india4moviesRouter from './routes/india4moviesRoutes.js';
 import moviesdaRouter from './routes/moviesdaRoutes.js';
 import skipRouter from './routes/skipRoutes.js';
@@ -4698,6 +4698,7 @@ const {
   tmdbKey: TMDB_KEY,
   setFreshNotifier,
   setHdplay4uNotifier,
+  setMovieboxNotifier,
 });
 app.use(notificationsRouter);
 
@@ -4911,13 +4912,19 @@ app.listen(port, () => {
   console.log(`🎬 FilmiBeat RSS proxy → http://localhost:${port}/api/rss?feed=all`);
   // Prewarm recent/popular MovieBox, Castle & HDPlay4u mappings into L1 on boot
   prewarmMappings(500).catch(() => {});
-  // Fetch & pin latest HDPlay4u catalog (`https://hdplay4u.tv/?cat=latest`) on primary every 1 hour
+  // Fetch & pin latest HDPlay4u + MoviBox catalogs on primary every 1 hour
   if (isPrimary) {
     setTimeout(() => {
       syncLatestHdplay4u({ pages: 2, warmLimit: 20 }).catch(() => {});
     }, 10_000).unref?.();
+    setTimeout(() => {
+      syncLatestMoviebox({ pages: 2, warmLimit: 20 }).catch(() => {});
+    }, 25_000).unref?.();
     setInterval(() => {
       syncLatestHdplay4u({ pages: 2, warmLimit: 20 }).catch(() => {});
+    }, 60 * 60_000).unref?.();
+    setInterval(() => {
+      syncLatestMoviebox({ pages: 2, warmLimit: 20 }).catch(() => {});
     }, 60 * 60_000).unref?.();
   } else {
     // Keep secondary instance L1 cache in sync with hourly primary pins

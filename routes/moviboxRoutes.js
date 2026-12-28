@@ -27,6 +27,7 @@
 
 import express from 'express';
 import crypto from 'crypto';
+import ProviderMapping from '../models/ProviderMapping.js';
 import { TMDB_API_KEY } from './tmdbRoutes.js';
 import { domainOf } from '../utils/siteDomains.js';
 import { getMovieboxSkipShort, registerAnchorConfigCacheClearer } from './anchorServerRoutes.js';
@@ -35,6 +36,15 @@ import {
   needsRevalidation, singleFlight, makeLookupKey, isTransientError,
   isCircuitOpen, recordTransientFailure, recordTransientSuccess, normTitle,
 } from '../utils/providerCache.js';
+import {
+  cleanMovieboxTitle,
+  dedupeMovieboxCatalogCards,
+  extractMovieboxDubLangs,
+  mergeMovieboxDubLists,
+  scoreMovieboxTmdbMatch,
+  slugifyMovieboxTitle,
+  yearOfDate,
+} from '../utils/moviboxCatalog.js';
 
 const router = express.Router();
 
@@ -347,6 +357,407 @@ export async function revalidateMovieboxDoc(doc) {
   if (!doc || doc.status === 'pinned') return;
   await resolveAndStoreMoviebox({ tmdb: doc.tmdbId, title: doc.matchedTitle, year: doc.matchedYear || 0, type: doc.type }).catch(() => {});
 }
+
+// ── Hourly latest catalog sync & auto-pinning (latest movies + series) ───────
+const mbLatestSyncStatus = {
+  running: false,
+  lastRunAt: null,
+  durationMs: 0,
+  found: 0,
+  pinned: 0,
+  alreadyPinned: 0,
+  warmed: 0,
+  failed: 0,
+  error: '',
+};
+
+let movieboxNotifier = null;
+export const setMovieboxNotifier = (fn) => {
+  movieboxNotifier = typeof fn === 'function' ? fn : null;
+};
+
+export function getMovieboxLatestSyncStatus() {
+  return { ...mbLatestSyncStatus };
+}
+
+const mbTmdbSearchCache = new Map(); // "type|title|year" -> { exp, val }
+async function findTmdbForMovieboxCard(card) {
+  if (!TMDB_API_KEY || !card?.title) return null;
+  const key = `${card.type}|${norm(card.title)}|${card.year || 0}`;
+  const cached = mbTmdbSearchCache.get(key);
+  if (cached && Date.now() < cached.exp) return cached.val;
+
+  const queryTmdb = async (withYear) => {
+    const qs = new URLSearchParams({
+      api_key: TMDB_API_KEY,
+      query: card.title,
+      include_adult: 'false',
+      ...(withYear && card.year ? { [card.type === 'tv' ? 'first_air_date_year' : 'year']: String(card.year) } : {}),
+    });
+    const r = await fetch(`https://api.themoviedb.org/3/search/${card.type === 'tv' ? 'tv' : 'movie'}?${qs}`, {
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!r.ok) return [];
+    const j = await r.json().catch(() => null);
+    return Array.isArray(j?.results) ? j.results : [];
+  };
+
+  try {
+    let candidates = await queryTmdb(true);
+    // Series on MoviBox are often dated by their latest season rather than first air year
+    if (!candidates.length || card.type === 'tv') {
+      const broad = await queryTmdb(false);
+      const seen = new Set(candidates.map((c) => c.id));
+      for (const b of broad) {
+        if (b?.id && !seen.has(b.id)) candidates.push(b);
+      }
+    }
+
+    let best = null;
+    let bestScore = 0;
+    for (const cand of candidates) {
+      const score = scoreMovieboxTmdbMatch(card, cand);
+      if (score > bestScore) {
+        bestScore = score;
+        best = {
+          tmdbId: Number(cand.id),
+          type: card.type,
+          title: cand.title || cand.name || card.title,
+          year: yearOfDate(cand.release_date || cand.first_air_date) || card.year || 0,
+          matchScore: Math.min(1, bestScore),
+        };
+      }
+    }
+
+    mbTmdbSearchCache.set(key, { exp: Date.now() + (best ? 12 * 3600e3 : 30 * 60e3), val: best });
+    if (mbTmdbSearchCache.size > 1500) mbTmdbSearchCache.delete(mbTmdbSearchCache.keys().next().value);
+    return best;
+  } catch {
+    return null;
+  }
+}
+
+/** Collect latest uploaded MoviBox movies & TV series from Filter (Latest), Home sections, and Trending. */
+export async function fetchLatestMovieboxCards({ pages = 2 } = {}) {
+  const totalPages = Math.min(4, Math.max(1, Number(pages) || 2));
+  await ensureGuest();
+  const rawItems = [];
+
+  const pushSubjects = (list) => {
+    if (Array.isArray(list)) rawItems.push(...list);
+  };
+
+  // 1) Home feed (`Cinema`, `Trending Now`, `Bollywood`, `South Indian`, `Indian Drama`, etc.)
+  const home = await mb(`/home?host=${HOST()}`).catch(() => null);
+  for (const op of home?.operatingList || []) pushSubjects(op?.subjects);
+
+  // 2) Latest Movies (channelId=1) & Latest TV Series (channelId=2) pages
+  for (let p = 1; p <= totalPages; p += 1) {
+    for (const channelId of [1, 2]) {
+      const res = await mb('/subject/filter', {
+        method: 'POST',
+        body: { page: p, perPage: 20, channelId, sort: 'Latest' },
+      }).catch(() => null);
+      pushSubjects(res?.items);
+      await new Promise((r) => setTimeout(r, 120));
+    }
+  }
+
+  // 3) Movies New Release / Movie tab operating sections + Trending
+  const tabMovies = await mb(`/tab-operating?tabId=2&host=${HOST()}`).catch(() => null);
+  for (const op of tabMovies?.operatingList || []) {
+    if (/new|cinema|trending|top movies|bollywood|action/i.test(String(op?.title || ''))) {
+      pushSubjects(op?.subjects);
+    }
+  }
+
+  const trending = await mb('/subject/trending?page=1&perPage=24').catch(() => null);
+  pushSubjects(trending?.subjectList);
+
+  return dedupeMovieboxCatalogCards(rawItems);
+}
+
+/**
+ * Syncs MoviBox's latest movies & series catalog, resolves TMDB IDs + full dub lists,
+ * warms signed HLS folders for top titles, and pins each mapping in MongoDB (`status: 'pinned'`)
+ * just like HDPlay4u so playback starts without an upstream search step.
+ */
+export async function syncLatestMoviebox({ pages = 2, warmLimit = 20, force = false } = {}) {
+  return singleFlight('moviebox:sync-latest', async () => {
+    const startedAt = Date.now();
+    mbLatestSyncStatus.running = true;
+    mbLatestSyncStatus.error = '';
+    const stats = {
+      ok: true,
+      found: 0,
+      pinned: 0,
+      alreadyPinned: 0,
+      warmed: 0,
+      failed: 0,
+      durationMs: 0,
+    };
+
+    try {
+      const cards = await fetchLatestMovieboxCards({ pages });
+      stats.found = cards.length;
+      if (!cards.length) {
+        stats.durationMs = Date.now() - startedAt;
+        Object.assign(mbLatestSyncStatus, { ...stats, running: false, lastRunAt: new Date() });
+        return stats;
+      }
+
+      const allSubIds = [...new Set(cards.flatMap((c) => c.allSubjectIds || [c.subjectId]).filter(Boolean))];
+      const existingDocs = await ProviderMapping.find({
+        provider: 'moviebox',
+        $or: [{ 'keys.subjectId': { $in: allSubIds } }, { 'keys.dubs.subjectId': { $in: allSubIds } }],
+      }).lean().catch(() => []);
+
+      const existingBySub = new Map();
+      for (const doc of existingDocs) {
+        if (doc?.keys?.subjectId) existingBySub.set(String(doc.keys.subjectId), doc);
+        for (const d of doc?.keys?.dubs || []) {
+          if (d?.subjectId && !existingBySub.has(String(d.subjectId))) {
+            existingBySub.set(String(d.subjectId), doc);
+          }
+        }
+      }
+
+      const { resolveMbHlsTitle } = await import('./mbHlsRoutes.js').catch(() => ({ resolveMbHlsTitle: null }));
+      const notifyEvents = [];
+      const seenTmdbPinned = new Set();
+
+      const processCard = async (card, idx) => {
+        let existing = null;
+        for (const sid of card.allSubjectIds || [card.subjectId]) {
+          if (existingBySub.has(sid)) { existing = existingBySub.get(sid); break; }
+        }
+
+        const isAlreadyPinned = Boolean(
+          existing
+          && existing.status === 'pinned'
+          && existing.tmdbId
+          && existing.keys?.subjectId
+          && existing.keys?.detailPath
+        );
+
+        if (isAlreadyPinned && !force) {
+          stats.alreadyPinned += 1;
+          const tKey = `${existing.type}:${existing.tmdbId}`;
+          if (seenTmdbPinned.has(tKey)) return;
+          seenTmdbPinned.add(tKey);
+
+          // Check top fresh pinned titles for newly added audio dubs & keep CloudFront folder warm
+          if (idx < 25) {
+            const freshDubs = await fetchDetailDubs({
+              subjectId: existing.keys.subjectId,
+              detailPath: existing.keys.detailPath,
+            }).catch(() => null);
+            if (freshDubs?.length) {
+              const merged = mergeMovieboxDubLists(existing.keys.dubs || [], freshDubs);
+              if (merged.addedLangs.length) {
+                await updateMappingKeys({
+                  tmdbId: existing.tmdbId,
+                  title: existing.matchedTitle || card.title,
+                  year: existing.matchedYear || card.year || 0,
+                  type: existing.type || card.type,
+                  provider: 'moviebox',
+                  patchKeys: { dubs: merged.dubs },
+                  dubsChecked: true,
+                }).catch(() => {});
+
+                const title = existing.matchedTitle || card.title;
+                const year = existing.matchedYear || card.year || '';
+                notifyEvents.push({
+                  kind: 'update',
+                  changeNote: `Added: ${merged.addedLangs.join(', ')} audio`,
+                  item: {
+                    title,
+                    year: year ? String(year) : '',
+                    slug: slugifyMovieboxTitle(title, year),
+                    tmdb_id: Number(existing.tmdbId),
+                    content_type: existing.type || card.type || 'movie',
+                    languages: merged.nextLangs,
+                    qualities: ['720p', '1080p'],
+                  },
+                });
+              }
+            }
+          }
+
+          if (idx < warmLimit && resolveMbHlsTitle) {
+            const warmed = await resolveMbHlsTitle({
+              tmdb: String(existing.tmdbId),
+              title: existing.matchedTitle || card.title,
+              year: existing.matchedYear || card.year || 0,
+              type: existing.type || card.type,
+              se: (existing.type || card.type) === 'tv' ? '1' : '',
+              ep: (existing.type || card.type) === 'tv' ? '1' : '',
+            }).catch(() => null);
+            if (warmed?.streams?.length || warmed?.mp4?.length) stats.warmed += 1;
+          }
+          return;
+        }
+
+        if (existing?.status === 'pinned' && existing?.source === 'admin') {
+          stats.alreadyPinned += 1;
+          return;
+        }
+
+        // Fetch full dubs list (Original + all language dubs) from MoviBox detail
+        const dubs = await fetchDetailDubs({ subjectId: card.subjectId, detailPath: card.detailPath })
+          .catch(() => [{
+            subjectId: card.subjectId,
+            detailPath: card.detailPath,
+            language: 'Original',
+            code: card.originalCode || '',
+            original: !card.hasDubTag,
+          }]);
+
+        const origDub = dubs.find((d) => d.original) || dubs[0] || {};
+        const canonicalSubId = String(origDub.subjectId || card.subjectId);
+        const canonicalPath = String(origDub.detailPath || card.detailPath);
+        if (!card.originalCode && origDub.code) card.originalCode = origDub.code;
+
+        // Re-check if another dub version from this title was already pinned in MongoDB
+        const dubIds = dubs.map((d) => String(d.subjectId || '')).filter(Boolean);
+        let tmdbId = existing?.tmdbId || null;
+        let finalTitle = existing?.matchedTitle || card.title;
+        let finalYear = existing?.matchedYear || card.year || 0;
+        let matchScore = 1;
+
+        if (!tmdbId && dubIds.length) {
+          const sibling = await ProviderMapping.findOne({
+            provider: 'moviebox',
+            $or: [{ 'keys.subjectId': { $in: dubIds } }, { 'keys.dubs.subjectId': { $in: dubIds } }],
+          }).lean().catch(() => null);
+          if (sibling?.status === 'pinned' && sibling.tmdbId) {
+            stats.alreadyPinned += 1;
+            return;
+          }
+          if (sibling?.tmdbId) {
+            tmdbId = sibling.tmdbId;
+            finalTitle = sibling.matchedTitle || finalTitle;
+            finalYear = sibling.matchedYear || finalYear;
+          }
+        }
+
+        if (!tmdbId || force) {
+          const tmdbHit = await findTmdbForMovieboxCard(card);
+          if (tmdbHit?.tmdbId) {
+            tmdbId = tmdbHit.tmdbId;
+            finalTitle = tmdbHit.title || finalTitle;
+            finalYear = tmdbHit.year || finalYear;
+            matchScore = tmdbHit.matchScore || 0.95;
+          }
+        }
+
+        if (!tmdbId) {
+          stats.failed += 1;
+          return;
+        }
+
+        const tKey = `${card.type}:${tmdbId}`;
+        if (seenTmdbPinned.has(tKey) && !force) {
+          stats.alreadyPinned += 1;
+          return;
+        }
+        seenTmdbPinned.add(tKey);
+
+        await saveMapping({
+          tmdbId,
+          title: finalTitle,
+          year: finalYear || 0,
+          type: card.type,
+          provider: 'moviebox',
+          keys: {
+            subjectId: canonicalSubId,
+            detailPath: canonicalPath,
+            dubs,
+          },
+          matchedTitle: finalTitle,
+          matchedYear: finalYear || null,
+          matchScore,
+          source: 'import',
+          status: 'pinned',
+          dubsChecked: dubs.length > 0,
+        });
+        stats.pinned += 1;
+
+        if (idx < warmLimit && resolveMbHlsTitle) {
+          const warmed = await resolveMbHlsTitle({
+            tmdb: String(tmdbId),
+            title: finalTitle,
+            year: finalYear || 0,
+            type: card.type,
+            se: card.type === 'tv' ? '1' : '',
+            ep: card.type === 'tv' ? '1' : '',
+          }).catch(() => null);
+          if (warmed?.streams?.length || warmed?.mp4?.length) stats.warmed += 1;
+        }
+
+        const langs = extractMovieboxDubLangs(dubs, card.languages);
+        const prevLangs = extractMovieboxDubLangs(existing?.keys?.dubs || []);
+        const isNewPin = !existing || existing.status !== 'pinned';
+        const addedLangs = langs.filter((l) => !prevLangs.includes(l));
+        if (isNewPin || addedLangs.length) {
+          notifyEvents.push({
+            kind: isNewPin ? 'new' : 'update',
+            changeNote: !isNewPin && addedLangs.length ? `Added: ${addedLangs.join(', ')} audio` : '',
+            item: {
+              title: finalTitle,
+              year: finalYear ? String(finalYear) : '',
+              slug: slugifyMovieboxTitle(finalTitle, finalYear),
+              tmdb_id: Number(tmdbId),
+              content_type: card.type,
+              languages: langs,
+              qualities: ['720p', '1080p'],
+              ...(card.print ? { print: card.print } : {}),
+            },
+          });
+        }
+      };
+
+      // Sequential with gentle pause so MoviBox does not reset connections under burst traffic
+      for (let i = 0; i < cards.length; i += 1) {
+        await processCard(cards[i], i).catch(() => { stats.failed += 1; });
+        await new Promise((r) => setTimeout(r, 150));
+      }
+
+      stats.durationMs = Date.now() - startedAt;
+      Object.assign(mbLatestSyncStatus, { ...stats, running: false, lastRunAt: new Date() });
+      console.log(
+        `📌 MoviBox latest sync: found=${stats.found}, newlyPinned=${stats.pinned}, alreadyPinned=${stats.alreadyPinned}, warmed=${stats.warmed}, failed=${stats.failed} (${stats.durationMs}ms)`
+      );
+
+      const isColdBootstrap = stats.alreadyPinned === 0 && notifyEvents.length > 10;
+      if (notifyEvents.length && !isColdBootstrap && movieboxNotifier) {
+        Promise.resolve(movieboxNotifier(notifyEvents))
+          .catch((e) => console.warn('   movieboxNotifier failed:', e.message));
+      }
+      return stats;
+    } catch (err) {
+      stats.ok = false;
+      stats.durationMs = Date.now() - startedAt;
+      Object.assign(mbLatestSyncStatus, {
+        ...stats,
+        running: false,
+        lastRunAt: new Date(),
+        error: String(err?.message || err),
+      });
+      return stats;
+    }
+  });
+}
+
+router.get('/latest', async (req, res) => {
+  try {
+    const pages = Math.min(4, Math.max(1, Number(req.query.pages) || 1));
+    const items = await fetchLatestMovieboxCards({ pages });
+    res.json({ ok: true, count: items.length, items });
+  } catch (e) {
+    res.status(502).json({ ok: false, error: e.message, items: [] });
+  }
+});
 
 router.get('/', async (req, res) => {
   // Optional lock: with MOVIBOX_KEY set, the key must come with the request.

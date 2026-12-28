@@ -6,7 +6,10 @@ import {
   getMapping, saveMapping, reportMappingSuccess, reportMappingFailure,
   invalidateMappingL1, clearCachedStreamsForPrefix, makeLookupKey,
 } from '../utils/providerCache.js';
-import { clearMoviboxCache, searchMovieboxCandidates, fetchDetailDubs } from './moviboxRoutes.js';
+import {
+  clearMoviboxCache, searchMovieboxCandidates, fetchDetailDubs,
+  syncLatestMoviebox, getMovieboxLatestSyncStatus,
+} from './moviboxRoutes.js';
 import { resolveMbHlsTitle, clearMbHlsCaches } from './mbHlsRoutes.js';
 import { resolveCastle, searchCastleCandidates, castleDetail } from '../controllers/castleController.js';
 import {
@@ -239,6 +242,26 @@ adminRouter.get('/', requireAdmin, async (req, res) => {
       counts.total += c.n;
     }
     res.json({ success: true, items, counts });
+  } catch (e) {
+    res.status(500).json({ success: false, message: e.message });
+  }
+});
+
+adminRouter.get('/moviebox/latest-status', requireAdmin, (_req, res) => {
+  res.json({ success: true, status: getMovieboxLatestSyncStatus() });
+});
+
+adminRouter.post('/moviebox/sync-latest', requireAdmin, async (req, res) => {
+  try {
+    const pages = Math.min(4, Math.max(1, Number(req.body?.pages) || 2));
+    const warmLimit = Math.min(40, Math.max(0, Number(req.body?.warmLimit) || 20));
+    const force = Boolean(req.body?.force);
+    const stats = await syncLatestMoviebox({ pages, warmLimit, force });
+    res.json({
+      success: Boolean(stats?.ok),
+      stats,
+      message: `MoviBox latest synced — ${stats.found} scanned, ${stats.pinned} newly pinned, ${stats.alreadyPinned} already pinned, ${stats.warmed} warmed`,
+    });
   } catch (e) {
     res.status(500).json({ success: false, message: e.message });
   }

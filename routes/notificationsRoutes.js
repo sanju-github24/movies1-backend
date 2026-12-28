@@ -110,6 +110,7 @@ export function createNotificationsModule({
   tmdbKey,
   setFreshNotifier,
   setHdplay4uNotifier,
+  setMovieboxNotifier,
 }) {
   const router = Router();
 
@@ -206,6 +207,7 @@ export function createNotificationsModule({
   if (isPrimary && telegramReady) {
     setFreshNotifier?.((events) => telegramNotifier.announceFreshEvents(events));
     setHdplay4uNotifier?.((events) => telegramNotifier.announceFreshEvents(events));
+    setMovieboxNotifier?.((events) => telegramNotifier.announceFreshEvents(events));
     setTimeout(checkWatchHtmlUpdates, 30_000).unref?.();
     setInterval(checkWatchHtmlUpdates, 5 * 60e3).unref?.();
   }
