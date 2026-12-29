@@ -37,6 +37,11 @@ import {
   pickFastbytesUrl,
 } from '../routes/moviesdaRoutes.js';
 import { rewriteHdplay4uM3u8, resolveHdplay4u } from '../routes/hdplay4uRoutes.js';
+import {
+  normalizeHdhubUrl,
+  pickHubcloudLink,
+  extractHubcloudNextUrl,
+} from '../routes/hdhubRoutes.js';
 
 test('formatRuntime formats minutes concisely', () => {
   assert.equal(formatRuntime(119), '1h 59m');
@@ -461,4 +466,31 @@ test('resolveHdplay4u never throws ReferenceError: req is not defined during res
   } finally {
     globalThis.fetch = prevFetch;
   }
+});
+
+test('hdhubRoutes handles relative search permalinks and HubCloud /box/ links', () => {
+  assert.equal(
+    normalizeHdhubUrl('/irandu-vaanam-2026-hdtc-tamil-full-movie/', 'https://new19.hdhub4u.cl'),
+    'https://new19.hdhub4u.cl/irandu-vaanam-2026-hdtc-tamil-full-movie/',
+  );
+  assert.equal(
+    normalizeHdhubUrl('https://old.hdhub4u.xyz/irandu-vaanam/?id=1', 'https://new19.hdhub4u.cl'),
+    'https://new19.hdhub4u.cl/irandu-vaanam/?id=1',
+  );
+
+  const hubdriveHtml = `
+    <a href="https://hubdrive.blog">Home</a>
+    <a href="https://hubcloud.mov/box/admin">Login</a>
+    <a href="https://hubcloud.mov/box/lnw1h6tifc0vcg9">[HubCloud Server]</a>
+  `;
+  assert.equal(pickHubcloudLink(hubdriveHtml), 'https://hubcloud.mov/box/lnw1h6tifc0vcg9');
+
+  const boxPageHtml = `
+    <a href="https://hubcloud.mov/box/admin">Login</a>
+    <a id="download" href="https://hubcloud.mov/box/lnw1h6tifc0vcg9?t=5aa61e33">Generate Direct Download Link</a>
+  `;
+  assert.equal(
+    extractHubcloudNextUrl(boxPageHtml, 'https://hubcloud.mov/box/lnw1h6tifc0vcg9'),
+    'https://hubcloud.mov/box/lnw1h6tifc0vcg9?t=5aa61e33',
+  );
 });

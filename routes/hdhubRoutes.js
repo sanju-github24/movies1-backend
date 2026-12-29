@@ -105,10 +105,16 @@ async function findPost(q, year, imdb) {
     return scored[0]?.d || null;
 }
 
-// A post's path, on the current domain: the one in its link may be long gone.
-const onBase = async (link) => {
-    try { const u = new URL(link); return `${await currentBase()}${u.pathname}${u.search}`; } catch { return link; }
-};
+// A post's path, on the current domain: search may hand out old domains OR relative permalinks ("/slug/").
+export function normalizeHdhubUrl(link, base) {
+    try {
+        const u = new URL(link, base);
+        return `${base}${u.pathname}${u.search}`;
+    } catch {
+        return link;
+    }
+}
+const onBase = async (link) => normalizeHdhubUrl(link, await currentBase());
 
 const FILE_HOSTS = /(^|\.)(hubdrive|hubcloud|hubcdn)\./i;
 const hostName = (link) => { try { return new URL(link).host; } catch { return ''; } };
@@ -241,12 +247,32 @@ router.get('/files', async (req, res) => {
 
 const textAfter = ($, re) => clean($('body').text().match(re)?.[1] || '');
 
+export function pickHubcloudLink(html, base = 'https://hubdrive.blog') {
+    const $ = cheerio.load(html || '');
+    const hrefs = $('a[href*="hubcloud"]').map((_, a) => $(a).attr('href')).get();
+    const pick = hrefs.find((x) => /\/(?:drive|box|video)\//i.test(x) && !/\/(?:admin|login|tg)\b/i.test(x));
+    if (!pick) return '';
+    try { return new URL(pick, base).href; } catch { return pick; }
+}
+
+export function extractHubcloudNextUrl(page1, baseUrl = '') {
+    const raw = (page1.match(/var\s+url\s*=\s*'([^']+)'/) || [])[1]
+        || (page1.match(/href="(https:\/\/[^"]+\/hubcloud\.php\?[^"]+)"/) || [])[1]?.replace(/&amp;/g, '&')
+        || (() => {
+            const $ = cheerio.load(page1 || '');
+            return $('a#download[href]').attr('href')
+                || $('a[href]').filter((_, a) => /generate\s+direct\s+download/i.test(clean($(a).text()))).first().attr('href')
+                || '';
+        })();
+    if (!raw) return '';
+    try { return baseUrl ? new URL(raw, baseUrl).href : raw; } catch { return raw; }
+}
+
 async function hubcloudPage(link) {
     const h = hostName(link);
     if (/hubcloud/i.test(h)) return link;
     if (!/hubdrive/i.test(h)) return '';
-    const $ = cheerio.load(await get(link));
-    return $('a[href*="hubcloud"]').map((_, a) => $(a).attr('href')).get().find((x) => /\/drive\//.test(x)) || '';
+    return pickHubcloudLink(await get(link), link);
 }
 
 /* The 10Gbps button bounces through a worker to a page whose ?link= is the
@@ -284,9 +310,8 @@ export async function hdhubServers(link) {
         const cloud = await hubcloudPage(link);
         if (!cloud) return { name: '', size: '', servers: [] };
         const page1 = await get(cloud);
-        // A /drive/ page sets it in a script; a /video/ page links it.
-        const next = (page1.match(/var\s+url\s*=\s*'([^']+)'/) || [])[1]
-            || (page1.match(/href="(https:\/\/[^"]+\/hubcloud\.php\?[^"]+)"/) || [])[1]?.replace(/&amp;/g, '&');
+        // /drive/ pages set `var url`, /video/ pages link `/hubcloud.php?...`, and /box/ pages use `a#download`.
+        const next = extractHubcloudNextUrl(page1, cloud);
         if (!next) return { name: '', size: '', servers: [] };
         const $ = cheerio.load(await get(next));
         const found = [];
