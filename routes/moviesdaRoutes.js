@@ -11,6 +11,7 @@
 import express from 'express';
 import * as cheerio from 'cheerio';
 import { domainOf, domainEvents } from '../utils/siteDomains.js';
+import { getMoviesdaTamilOnly } from './anchorServerRoutes.js';
 
 const router = express.Router();
 
@@ -428,6 +429,9 @@ router.get('/resolve', async (req, res) => {
     const episode = Number(req.query.episode) || 1;
 
     if (!title) return res.status(400).json({ error: 'title is required', streams: [] });
+    if (req.query.force !== '1' && !(await getMoviesdaTamilOnly())) {
+        return res.json({ skipped: true, reason: 'disabled', streams: [] });
+    }
     if (!isTamilOnlyRequest({ original, languages })) {
         return res.json({ skipped: true, reason: 'not_tamil_only', streams: [] });
     }

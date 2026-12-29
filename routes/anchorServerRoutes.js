@@ -3,8 +3,8 @@
 // order. The frontend (utils/anchorTmdb.js) reads GET / and builds its provider
 // list from it; the admin sets it with PUT /.
 //
-//   GET  /         { order:[key,...], movieboxSkipShort:boolean }   public
-//   PUT  /         { order?:[key,...], movieboxSkipShort?:boolean } admin only
+//   GET  /         { order:[key,...], movieboxSkipShort:boolean, moviesdaTamilOnly:boolean }   public
+//   PUT  /         { order?:[key,...], movieboxSkipShort?:boolean, moviesdaTamilOnly?:boolean } admin only
 //
 // Keys: own, castle, moviebox, hdplay4u, languages, singularity, bingr, filmu.
 // =====================================================================
@@ -21,6 +21,7 @@ const schema = new mongoose.Schema({
   order: { type: [String], default: [] },
   disabled: { type: [String], default: [] },
   movieboxSkipShort: { type: Boolean, default: false },
+  moviesdaTamilOnly: { type: Boolean, default: false },
   updatedBy: { type: String, default: '' },
   updatedAt: { type: Date, default: Date.now },
 }, { versionKey: false });
@@ -44,9 +45,10 @@ export function effectiveOrder(doc) {
   return order.length ? order : [...DEFAULT_ORDER];
 }
 
-// Short in-memory cache so MovieBox resolvers don't hit MongoDB on every request,
+// Short in-memory cache so resolvers don't hit MongoDB on every request,
 // invalidated immediately when the admin updates the setting.
 let _skipShortCache = null; // { value: boolean, at: number }
+let _moviesdaTamilOnlyCache = null; // { value: boolean, at: number }
 const _cacheClearers = new Set();
 export function registerAnchorConfigCacheClearer(fn) {
   if (typeof fn === 'function') _cacheClearers.add(fn);
@@ -62,27 +64,42 @@ export async function getMovieboxSkipShort() {
     return false;
   }
 }
+export async function getMoviesdaTamilOnly() {
+  if (_moviesdaTamilOnlyCache && Date.now() - _moviesdaTamilOnlyCache.at < 30_000) return _moviesdaTamilOnlyCache.value;
+  try {
+    const doc = await AnchorServerConfig.findById('anchorServers').lean();
+    const val = !!doc?.moviesdaTamilOnly;
+    _moviesdaTamilOnlyCache = { value: val, at: Date.now() };
+    return val;
+  } catch {
+    return false;
+  }
+}
 
 const router = express.Router();
 
 router.get('/', async (_req, res) => {
   const doc = await AnchorServerConfig.findById('anchorServers').lean().catch(() => null);
   const movieboxSkipShort = !!doc?.movieboxSkipShort;
+  const moviesdaTamilOnly = !!doc?.moviesdaTamilOnly;
   _skipShortCache = { value: movieboxSkipShort, at: Date.now() };
+  _moviesdaTamilOnlyCache = { value: moviesdaTamilOnly, at: Date.now() };
   res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
   res.json({
     order: effectiveOrder(doc),
     keys: SERVER_KEYS,
     default: DEFAULT_ORDER,
     movieboxSkipShort,
+    moviesdaTamilOnly,
   });
 });
 
 router.put('/', requireAdmin, async (req, res) => {
   const hasOrder = Array.isArray(req.body?.order);
   const hasSkip = typeof req.body?.movieboxSkipShort === 'boolean';
-  if (!hasOrder && !hasSkip) {
-    return res.status(400).json({ success: false, message: 'Provide order array and/or movieboxSkipShort boolean' });
+  const hasMoviesda = typeof req.body?.moviesdaTamilOnly === 'boolean';
+  if (!hasOrder && !hasSkip && !hasMoviesda) {
+    return res.status(400).json({ success: false, message: 'Provide order array and/or toggle booleans' });
   }
   const by = String(await emailFrom(req) || '');
   const update = { updatedBy: by, updatedAt: new Date() };
@@ -94,6 +111,9 @@ router.put('/', requireAdmin, async (req, res) => {
   if (hasSkip) {
     update.movieboxSkipShort = req.body.movieboxSkipShort;
   }
+  if (hasMoviesda) {
+    update.moviesdaTamilOnly = req.body.moviesdaTamilOnly;
+  }
   const doc = await AnchorServerConfig.findByIdAndUpdate(
     'anchorServers',
     { $set: update },
@@ -101,10 +121,12 @@ router.put('/', requireAdmin, async (req, res) => {
   ).lean();
   const order = effectiveOrder(doc);
   const movieboxSkipShort = !!doc?.movieboxSkipShort;
+  const moviesdaTamilOnly = !!doc?.moviesdaTamilOnly;
   _skipShortCache = { value: movieboxSkipShort, at: Date.now() };
+  _moviesdaTamilOnlyCache = { value: moviesdaTamilOnly, at: Date.now() };
   for (const fn of _cacheClearers) { try { fn(); } catch {} }
-  console.log(`🎬 AnchorHD config → order:[${order.join(', ')}] movieboxSkipShort:${movieboxSkipShort} by ${by || 'admin'}`);
-  res.json({ success: true, order, movieboxSkipShort });
+  console.log(`🎬 AnchorHD config → order:[${order.join(', ')}] movieboxSkipShort:${movieboxSkipShort} moviesdaTamilOnly:${moviesdaTamilOnly} by ${by || 'admin'}`);
+  res.json({ success: true, order, movieboxSkipShort, moviesdaTamilOnly });
 });
 
 export default router;
