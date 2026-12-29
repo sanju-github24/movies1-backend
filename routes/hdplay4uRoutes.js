@@ -228,11 +228,7 @@ async function lookupTmdbMeta({ tmdbId, type }) {
 }
 
 async function fetchSiteText(pathOrUrl, timeoutMs = 15000) {
-  const rawRoot = baseUrl();
-  const refParam = String(req.query.ref || '').trim();
-  const root = /^https?:\/\/[^/]*hdplay4u\.[a-z]+/i.test(refParam)
-    ? (() => { try { return new URL(refParam).origin; } catch { return rawRoot; } })()
-    : rawRoot;
+  const root = baseUrl();
   const target = /^https?:\/\//i.test(pathOrUrl) ? pathOrUrl : `${root}${pathOrUrl.startsWith('/') ? '' : '/'}${pathOrUrl}`;
   const r = await fetch(target, {
     headers: { 'User-Agent': UA, Referer: `${root}/`, Accept: 'text/html,application/json,*/*' },
@@ -253,11 +249,7 @@ async function searchSite({ q = '', type = '', lang = '', genre = '', industry =
   params.set('page', String(Math.max(1, Number(page) || 1)));
   params.set('per_page', String(Math.min(50, Math.max(1, Number(perPage) || 30))));
 
-  const rawRoot = baseUrl();
-  const refParam = String(req.query.ref || '').trim();
-  const root = /^https?:\/\/[^/]*hdplay4u\.[a-z]+/i.test(refParam)
-    ? (() => { try { return new URL(refParam).origin; } catch { return rawRoot; } })()
-    : rawRoot;
+  const root = baseUrl();
   const r = await fetch(`${root}/api/search.php?${params}`, {
     headers: { 'User-Agent': UA, Referer: `${root}/`, Accept: 'application/json' },
     signal: AbortSignal.timeout(12000),
@@ -364,11 +356,7 @@ async function parseMasterPlaylist(masterUrl, forceRefresh = false) {
   const cached = !forceRefresh ? masterCache.get(masterUrl) : null;
   if (cached) return cached;
 
-  const rawRoot = baseUrl();
-  const refParam = String(req.query.ref || '').trim();
-  const root = /^https?:\/\/[^/]*hdplay4u\.[a-z]+/i.test(refParam)
-    ? (() => { try { return new URL(refParam).origin; } catch { return rawRoot; } })()
-    : rawRoot;
+  const root = baseUrl();
   let text = '';
   let finalUrl = masterUrl;
   try {
@@ -609,11 +597,7 @@ export async function resolveHdplay4u({ imdbId = '', tmdbId = '', title = '', ye
 
     const reqYear = yearOf(year);
     const reqMapType = normType === 'tv' ? 'tv' : 'movie';
-    const rawRoot = baseUrl();
-  const refParam = String(req.query.ref || '').trim();
-  const root = /^https?:\/\/[^/]*hdplay4u\.[a-z]+/i.test(refParam)
-    ? (() => { try { return new URL(refParam).origin; } catch { return rawRoot; } })()
-    : rawRoot;
+    const root = baseUrl();
 
     // Check L1 / MongoDB ProviderMapping FIRST (even before TMDB lookup) so pinned/ok titles are instant
     let mappingDoc = null;
@@ -1671,7 +1655,7 @@ export function rewriteHdplay4uM3u8(rawText, finalUrl, req, root) {
   const hasByterange = /#EXT-X-BYTERANGE:/i.test(rawText);
 
   const wrapManifest = (u, extra = '') => {
-    try { return `${proxy}?url=${encodeURIComponent(new URL(u, finalUrl).href)}${extra}`; } catch { return u; }
+    try { return `${proxy}?url=${encodeURIComponent(new URL(u, finalUrl).href)}&ref=${encodeURIComponent(`${root}/`)}${extra}`; } catch { return u; }
   };
   const wrapSegment = (u) => {
     try {

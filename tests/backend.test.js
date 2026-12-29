@@ -36,7 +36,7 @@ import {
   extractMoviesdaDownloadFiles,
   pickFastbytesUrl,
 } from '../routes/moviesdaRoutes.js';
-import { rewriteHdplay4uM3u8 } from '../routes/hdplay4uRoutes.js';
+import { rewriteHdplay4uM3u8, resolveHdplay4u } from '../routes/hdplay4uRoutes.js';
 
 test('formatRuntime formats minutes concisely', () => {
   assert.equal(formatRuntime(119), '1h 59m');
@@ -444,4 +444,21 @@ test('rewriteHdplay4uM3u8 routes segments through /api/hdplay4u/proxy instead of
   assert.match(out, /https:\/\/api\.1anchormovies\.buzz\/api\/hdplay4u\/proxy\?url=/);
   assert.match(out, /ref=https%3A%2F%2Fhdplay4u\.net%2F/);
   assert.ok(!out.includes('jtv-proxy.sanjusanjay0444.workers.dev'));
+});
+
+test('resolveHdplay4u never throws ReferenceError: req is not defined during resolve/search', async () => {
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/api/search.php')) {
+      return new Response(JSON.stringify({ ok: true, items: [] }), { status: 200 });
+    }
+    return new Response('', { status: 404 });
+  };
+  try {
+    const res = await resolveHdplay4u({ imdbId: 'tt0000000', title: 'RegressionTestMovie', year: 2026, type: 'movie' });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'not_found');
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
 });
