@@ -427,9 +427,10 @@ router.get('/resolve', async (req, res) => {
     const tv = req.query.type === 'tv';
     const season = Number(req.query.season) || 1;
     const episode = Number(req.query.episode) || 1;
+    const isDownloadOnly = req.query.purpose === 'download';
 
     if (!title) return res.status(400).json({ error: 'title is required', streams: [] });
-    if (req.query.force !== '1' && !(await getMoviesdaTamilOnly())) {
+    if (!isDownloadOnly && req.query.force !== '1' && !(await getMoviesdaTamilOnly())) {
         return res.json({ skipped: true, reason: 'disabled', streams: [] });
     }
     if (!isTamilOnlyRequest({ original, languages })) {
