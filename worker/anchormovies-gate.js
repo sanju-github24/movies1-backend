@@ -215,25 +215,141 @@ export default {
       }
       const [, fileId, ...rest] = objKey.split("/");
       if (!fileId) return cors(new Response("Not found", { status: 404 }), origin);
+      const filename = decodeURIComponent(rest.join("/") || fileId).replace(/["\\]/g, "");
       const reqRange = (req.headers.get("Range") || "").trim();
-      const rangeCacheable = req.method === "GET" && /^bytes=\d+-\d+$/.test(reqRange);
-      const driveCache = caches.default;
-      const driveCacheKey = rangeCacheable
-        ? new Request(`https://drive-cache.internal/${encodeURIComponent(fileId)}?r=${encodeURIComponent(reqRange)}`, { method: "GET" })
-        : null;
-      if (driveCacheKey) {
-        const hit = await driveCache.match(driveCacheKey);
-        if (hit) {
-          const hh = new Headers(hit.headers);
-          const origRange = hh.get("x-orig-content-range");
-          const origStatus = Number(hh.get("x-orig-status")) || (origRange ? 206 : 200);
-          if (origRange) hh.set("content-range", origRange);
-          hh.delete("x-orig-content-range");
-          hh.delete("x-orig-status");
-          hh.set("x-cache", "HIT");
-          return cors(new Response(hit.body, { status: origStatus, headers: hh }), origin);
+      const rangeMatch = req.method === "GET" ? reqRange.match(/^bytes=(\d+)-(\d*)$/) : null;
+
+      // Aligned 4 MiB Cloudflare Edge chunk cache + parallel read-ahead for Range playback.
+      // Open-ended Chrome/ExoPlayer requests (bytes=0-) get a bounded cached 4 MiB 206 slice
+      // while ctx.waitUntil pre-warms the next 2 chunks + tail Cues chunk from Google Drive.
+      if (rangeMatch) {
+        const DRIVE_CHUNK = 4 * 1024 * 1024;
+        const start = Number(rangeMatch[1]);
+        const reqEnd = rangeMatch[2] ? Number(rangeMatch[2]) : null;
+        if (Number.isFinite(start) && start >= 0 && (reqEnd === null || reqEnd >= start)) {
+          const chunkIdx = Math.floor(start / DRIVE_CHUNK);
+          const driveCache = caches.default;
+          const chunkKeyFor = (idx) => new Request(
+            `https://drive-cache.internal/${encodeURIComponent(fileId)}?v=2&c=${idx}`,
+            { method: "GET" }
+          );
+
+          const loadChunkAndCache = async (idx) => {
+            const cKey = chunkKeyFor(idx);
+            const exists = await driveCache.match(cKey);
+            if (exists) return;
+            const cStart = idx * DRIVE_CHUNK;
+            const cEnd = cStart + DRIVE_CHUNK - 1;
+            const token = await driveAccessToken(env);
+            const up = await fetch(
+              `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`,
+              { headers: { Authorization: `Bearer ${token}`, Range: `bytes=${cStart}-${cEnd}` } }
+            );
+            if (!up.ok && up.status !== 206) return;
+            const buf = await up.arrayBuffer();
+            const cr = up.headers.get("content-range") || "";
+            const totalMatch = cr.match(/\/(\d+)$/);
+            const totalSize = totalMatch ? Number(totalMatch[1]) : (cStart + buf.byteLength);
+            const contentType = up.headers.get("content-type") || "application/octet-stream";
+            if (buf.byteLength > 0) {
+              const ch = new Headers({
+                "content-type": contentType,
+                "content-length": String(buf.byteLength),
+                "cache-control": "public, max-age=86400",
+                "x-chunk-start": String(cStart),
+                "x-total-size": String(totalSize),
+              });
+              await driveCache.put(cKey, new Response(buf, { status: 200, headers: ch })).catch(() => {});
+            }
+          };
+
+          const hit = await driveCache.match(chunkKeyFor(chunkIdx));
+          if (hit) {
+            const buf = await hit.arrayBuffer();
+            const chunkStart = Number(hit.headers.get("x-chunk-start")) || chunkIdx * DRIVE_CHUNK;
+            const total = Number(hit.headers.get("x-total-size")) || (chunkStart + buf.byteLength);
+            const contentType = hit.headers.get("content-type") || "application/octet-stream";
+            const maxIdx = total > 0 ? Math.floor((total - 1) / DRIVE_CHUNK) : chunkIdx;
+            const warmIndices = [];
+            if (chunkIdx + 1 <= maxIdx) warmIndices.push(chunkIdx + 1);
+            if (chunkIdx + 2 <= maxIdx) warmIndices.push(chunkIdx + 2);
+            if (warmIndices.length) ctx.waitUntil(Promise.allSettled(warmIndices.map(loadChunkAndCache)));
+
+            const relStart = Math.max(0, start - chunkStart);
+            const chunkActualEnd = chunkStart + buf.byteLength - 1;
+            const outEnd = reqEnd !== null ? Math.min(reqEnd, chunkActualEnd) : chunkActualEnd;
+            const slice = buf.slice(relStart, outEnd - chunkStart + 1);
+            return cors(new Response(slice, {
+              status: 206,
+              headers: {
+                "content-type": contentType,
+                "content-length": String(slice.byteLength),
+                "content-range": `bytes ${start}-${outEnd}/${total}`,
+                "accept-ranges": "bytes",
+                "content-disposition": `attachment; filename="${filename}"`,
+                "cache-control": "private, max-age=1800",
+                "x-source": "drive",
+                "x-cache": "HIT",
+              },
+            }), origin);
+          }
+
+          // Cache MISS: stream progressively from byte 0 (never block on arrayBuffer!) while
+          // caching aligned chunks & warming read-ahead chunks in background via ctx.waitUntil.
+          const alignedStart = chunkIdx * DRIVE_CHUNK;
+          const alignedEnd = alignedStart + DRIVE_CHUNK - 1;
+          const fetchEnd = reqEnd !== null ? Math.min(reqEnd, alignedEnd) : alignedEnd;
+          let up;
+          try {
+            const gToken = await driveAccessToken(env);
+            up = await fetch(
+              `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`,
+              { headers: { Authorization: `Bearer ${gToken}`, Range: `bytes=${start}-${fetchEnd}` } }
+            );
+          } catch (e) {
+            return cors(new Response(`Drive: ${e.message}`, { status: 502 }), origin);
+          }
+          if (up.status === 404) return cors(new Response("Not found", { status: 404 }), origin);
+          if (!up.ok && up.status !== 206) {
+            return cors(new Response(`Upstream ${up.status}`, { status: 502 }), origin);
+          }
+          const cr = up.headers.get("content-range") || "";
+          const totalMatch = cr.match(/\/(\d+)$/);
+          const total = totalMatch ? Number(totalMatch[1]) : 0;
+          const contentType = up.headers.get("content-type") || "application/octet-stream";
+          const maxIdx = total > 0 ? Math.floor((total - 1) / DRIVE_CHUNK) : chunkIdx;
+          const warmIndices = [];
+          if (chunkIdx + 1 <= maxIdx) warmIndices.push(chunkIdx + 1);
+          if (chunkIdx + 2 <= maxIdx) warmIndices.push(chunkIdx + 2);
+          if (chunkIdx === 0 && maxIdx > 2) warmIndices.push(maxIdx);
+          if (chunkIdx === 0 && fetchEnd < alignedEnd) warmIndices.unshift(0);
+          if (warmIndices.length) ctx.waitUntil(Promise.allSettled(warmIndices.map(loadChunkAndCache)));
+
+          const outHeaders = new Headers({
+            "content-type": contentType,
+            "accept-ranges": "bytes",
+            "content-disposition": `attachment; filename="${filename}"`,
+            "cache-control": "private, max-age=1800",
+            "x-source": "drive",
+            "x-cache": "MISS",
+          });
+          if (up.headers.get("content-length")) outHeaders.set("content-length", up.headers.get("content-length"));
+          if (cr) outHeaders.set("content-range", cr);
+
+          if (up.body && start === alignedStart && fetchEnd === alignedEnd && up.status === 206) {
+            const [clientBody, cacheBody] = up.body.tee();
+            const ch = new Headers(outHeaders);
+            ch.set("cache-control", "public, max-age=86400");
+            ch.set("x-chunk-start", String(alignedStart));
+            if (total) ch.set("x-total-size", String(total));
+            ctx.waitUntil(driveCache.put(chunkKeyFor(chunkIdx), new Response(cacheBody, { status: 200, headers: ch })).catch(() => {}));
+            return cors(new Response(clientBody, { status: 206, headers: outHeaders }), origin);
+          }
+          return cors(new Response(up.body, { status: up.status, headers: outHeaders }), origin);
         }
       }
+
+      // Full download (no Range header) or HEAD passes straight through without chunk splitting
       let up;
       try {
         up = await driveFetch(env, fileId, req);
@@ -250,25 +366,9 @@ export default {
         if (v) h.set(k, v);
       }
       h.set("accept-ranges", "bytes");
-      const filename = decodeURIComponent(rest.join("/") || fileId).replace(/["\\]/g, "");
       h.set("content-disposition", `attachment; filename="${filename}"`);
-      // Allow browser + edge caching on small header/Cues chunks so seeking & startup avoid 1-2s Drive round-trips.
-      h.set("cache-control", "private, max-age=1800");
+      h.set("cache-control", "no-store");
       h.set("x-source", "drive");
-      const len = Number(h.get("content-length")) || 0;
-      const MAX_DRIVE_CHUNK_CACHE = 8 * 1024 * 1024;
-      if (driveCacheKey && len > 0 && len <= MAX_DRIVE_CHUNK_CACHE) {
-        const [clientBody, cacheBody] = up.body ? up.body.tee() : [null, null];
-        if (cacheBody) {
-          const ch = new Headers(h);
-          ch.set("x-orig-status", String(up.status));
-          if (h.get("content-range")) ch.set("x-orig-content-range", h.get("content-range"));
-          ch.set("cache-control", "public, max-age=86400");
-          ctx.waitUntil(driveCache.put(driveCacheKey, new Response(cacheBody, { status: 200, headers: ch })).catch(() => {}));
-        }
-        h.set("x-cache", "MISS");
-        return cors(new Response(clientBody, { status: up.status, headers: h }), origin);
-      }
       return cors(new Response(up.body, { status: up.status, headers: h }), origin);
     }
 
