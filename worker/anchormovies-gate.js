@@ -215,6 +215,25 @@ export default {
       }
       const [, fileId, ...rest] = objKey.split("/");
       if (!fileId) return cors(new Response("Not found", { status: 404 }), origin);
+      const reqRange = (req.headers.get("Range") || "").trim();
+      const rangeCacheable = req.method === "GET" && /^bytes=\d+-\d+$/.test(reqRange);
+      const driveCache = caches.default;
+      const driveCacheKey = rangeCacheable
+        ? new Request(`https://drive-cache.internal/${encodeURIComponent(fileId)}?r=${encodeURIComponent(reqRange)}`, { method: "GET" })
+        : null;
+      if (driveCacheKey) {
+        const hit = await driveCache.match(driveCacheKey);
+        if (hit) {
+          const hh = new Headers(hit.headers);
+          const origRange = hh.get("x-orig-content-range");
+          const origStatus = Number(hh.get("x-orig-status")) || (origRange ? 206 : 200);
+          if (origRange) hh.set("content-range", origRange);
+          hh.delete("x-orig-content-range");
+          hh.delete("x-orig-status");
+          hh.set("x-cache", "HIT");
+          return cors(new Response(hit.body, { status: origStatus, headers: hh }), origin);
+        }
+      }
       let up;
       try {
         up = await driveFetch(env, fileId, req);
@@ -233,10 +252,23 @@ export default {
       h.set("accept-ranges", "bytes");
       const filename = decodeURIComponent(rest.join("/") || fileId).replace(/["\\]/g, "");
       h.set("content-disposition", `attachment; filename="${filename}"`);
-      // Per-viewer token in the URL and a body far past the Cache API ceiling:
-      // there is nothing here worth storing at the edge.
-      h.set("cache-control", "no-store");
+      // Allow browser + edge caching on small header/Cues chunks so seeking & startup avoid 1-2s Drive round-trips.
+      h.set("cache-control", "private, max-age=1800");
       h.set("x-source", "drive");
+      const len = Number(h.get("content-length")) || 0;
+      const MAX_DRIVE_CHUNK_CACHE = 8 * 1024 * 1024;
+      if (driveCacheKey && len > 0 && len <= MAX_DRIVE_CHUNK_CACHE) {
+        const [clientBody, cacheBody] = up.body ? up.body.tee() : [null, null];
+        if (cacheBody) {
+          const ch = new Headers(h);
+          ch.set("x-orig-status", String(up.status));
+          if (h.get("content-range")) ch.set("x-orig-content-range", h.get("content-range"));
+          ch.set("cache-control", "public, max-age=86400");
+          ctx.waitUntil(driveCache.put(driveCacheKey, new Response(cacheBody, { status: 200, headers: ch })).catch(() => {}));
+        }
+        h.set("x-cache", "MISS");
+        return cors(new Response(clientBody, { status: up.status, headers: h }), origin);
+      }
       return cors(new Response(up.body, { status: up.status, headers: h }), origin);
     }
 

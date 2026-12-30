@@ -1672,72 +1672,111 @@ app.get("/api/wt20/commentary", async (req, res) => {
 // 🇮🇳 BCCI PROXY ROUTES
 // =====================================
 // ─────────────────────────────────────────────────────────────────────
-// 🔐 R2 signed playback — mints a 24h token for our own HLS on the Worker.
-// Matches worker.js HMAC: sig = HMAC-SHA256(SIGNING_SECRET, "movies/<slug>:<exp>").
-// Store the permanent path (movies/<slug>/master.m3u8) in Supabase; the site
-// calls this on Play to get a fresh, expiring URL — never store the signed URL.
-//   GET /api/movie-stream?path=movies/<slug>/master.m3u8[&hours=24]
-// ─────────────────────────────────────────────────────────────────────
-app.get("/api/movie-stream", (req, res) => {
-  let p = String(req.query.path || "").trim().replace(/^\/+/, "");
-  const hours = Math.min(Math.max(parseInt(req.query.hours) || 24, 1), 168);
+function normalizeWorkerObjectPath(rawInput) {
+  const raw = String(rawInput || "").trim();
+  if (!raw || raw.includes("..")) return null;
+
+  // 1) Decode dl.1anchormovies.(buzz|live)/d/<b64>.<sig>/<name> permanently into drive/... or downloads/...
+  if (/^https?:\/\//i.test(raw)) {
+    let parsed;
+    try { parsed = new URL(raw); } catch { return null; }
+    const host = parsed.hostname.toLowerCase();
+    const baseHost = (process.env.R2_WORKER_BASE || "").replace(/^https?:\/\//, "").replace(/\/.*$/, "").toLowerCase();
+
+    if (/^dl\.1anchormovies\.(?:buzz|live)$/i.test(host) && parsed.pathname.startsWith("/d/")) {
+      const tok = parsed.pathname.split("/")[2] || "";
+      const b64 = tok.split(".")[0];
+      if (b64) {
+        try {
+          const decoded = JSON.parse(Buffer.from(b64, "base64url").toString("utf8"));
+          const inner = String(decoded?.p || "").trim().replace(/^\/+/, "");
+          if (inner && !inner.includes("..") && /^(?:b2\/)?(?:drive|downloads|movies)\//.test(inner)) {
+            return inner;
+          }
+        } catch { /* fall through */ }
+      }
+      return null;
+    }
+
+    const isOurs = host === baseHost || /^stream\.1anchormovies\.(?:buzz|live)$/i.test(host) || /\.r2\.dev$/i.test(host);
+    if (!isOurs) {
+      // Allow extracting path when someone passes /api/permanent/<objPath> on our API origin
+      const permMatch = decodeURIComponent(parsed.pathname).match(/^\/api\/permanent\/(.+)$/);
+      if (permMatch && permMatch[1] && !permMatch[1].includes("..")) {
+        return permMatch[1].replace(/^\/+/, "");
+      }
+      return null;
+    }
+    const cleanPath = decodeURIComponent(parsed.pathname).replace(/^\/+/, "");
+    return cleanPath && !cleanPath.includes("..") ? cleanPath : null;
+  }
+
+  let p = raw.replace(/^\/+/, "");
+  if (p.startsWith("api/permanent/")) p = p.slice("api/permanent/".length);
+  if (!p || p.includes("..")) return null;
+  return p;
+}
+
+function normalizePlayableWorkerPath(rawInput) {
+  let p = normalizeWorkerObjectPath(rawInput);
+  if (!p) return null;
+  if (/^(?:b2\/)?(?:drive|downloads)\//.test(p) || /\.(?:m3u8|mkv|mp4|m4v|webm)$/i.test(p)) {
+    return p;
+  }
+  if (!p.includes("/")) return `movies/${p}/master.m3u8`;
+  return `${p.replace(/\/+$/, "")}/master.m3u8`;
+}
+
+function signWorkerPath(rawOrPath, hours = 24) {
   const base = (process.env.R2_WORKER_BASE || "").replace(/\/$/, "");
   const secret = process.env.SIGNING_SECRET || "";
-  if (!base || !secret) return res.status(500).json({ success: false, error: "streaming not configured" });
-  // accept a bare slug, a full path, or a full URL — normalise to movies/<slug>/master.m3u8
-  if (/^https?:\/\//i.test(p)) { try { p = new URL(p).pathname.replace(/^\/+/, ""); } catch { } }
-  if (!p.includes("/")) p = `movies/${p}/master.m3u8`;
-  else if (!p.endsWith(".m3u8")) p = `${p.replace(/\/+$/, "")}/master.m3u8`;
-  // "b2/movies/<slug>/..." routes to Backblaze on the Worker, but the token is
-  // scoped to movies/<slug> on BOTH backends — so sign without the b2/ prefix
-  // while keeping it in the URL.
+  if (!base || !secret) return null;
+  const p = normalizePlayableWorkerPath(rawOrPath);
+  if (!p || !p.includes("/")) return null;
   const routed = p.startsWith("b2/");
   const objPath = routed ? p.slice(3) : p;
-  const prefix = objPath.split("/").slice(0, 2).join("/"); // movies/<slug>
-  const exp = Math.floor(Date.now() / 1000) + hours * 3600;
+  const prefix = objPath.split("/").slice(0, 2).join("/");
+  const h = Math.min(Math.max(parseInt(hours, 10) || 24, 1), 168);
+  const exp = Math.floor(Date.now() / 1000) + h * 3600;
   const sig = crypto.createHmac("sha256", secret).update(`${prefix}:${exp}`).digest("hex");
-  const url = `${base.startsWith("http") ? base : "https://" + base}/${p}?t=${exp}.${sig}`;
-  res.json({ success: true, url, expiresAt: exp * 1000 });
+  const encodedPath = p.split("/").map((seg) => encodeURIComponent(seg)).join("/");
+  const url = `${base.startsWith("http") ? base : "https://" + base}/${encodedPath}?t=${exp}.${sig}`;
+  return { url, path: p, expiresAt: exp * 1000 };
+}
+
+// 🔐 R2 & Drive signed playback — mints a 24h token for our own CDN Worker.
+// Matches worker.js HMAC: sig = HMAC-SHA256(SIGNING_SECRET, "<prefix>:<exp>").
+// Accepts permanent paths (movies/<slug>/master.m3u8, drive/<id>/<file.mkv>)
+// as well as dl.1anchormovies.buzz/d/... or expired stream.1anchormovies.buzz URLs.
+// ─────────────────────────────────────────────────────────────────────
+app.get("/api/movie-stream", (req, res) => {
+  const signed = signWorkerPath(req.query.path, req.query.hours);
+  if (!signed) {
+    const base = (process.env.R2_WORKER_BASE || "").replace(/\/$/, "");
+    const secret = process.env.SIGNING_SECRET || "";
+    if (!base || !secret) return res.status(500).json({ success: false, error: "streaming not configured" });
+    return res.status(400).json({ success: false, error: "invalid stream path" });
+  }
+  res.json({ success: true, url: signed.url, path: signed.path, expiresAt: signed.expiresAt });
 });
 
 // ─────────────────────────────────────────────────────────────────────
 // 🏠 OWN STREAM — "do we host this TMDB title ourselves?"
-//
-// The player's TMDB tab goes out to a third party for a manifest. For the 133
-// titles we host there is no reason to: our own copy is on our own CDN, it is
-// the quality we uploaded, and it does not stop working when somebody else
-// changes their mind. This answers by TMDB id so the player can ask before it
-// asks anyone else, and falls silent (success:false) when we have nothing —
-// the caller then carries on exactly as it did.
-//
-//   GET /api/own-stream?tmdbId=550[&type=tv&season=1&episode=3]
 // ─────────────────────────────────────────────────────────────────────
 function signOwnPath(p, hours = 24) {
-  const base = (process.env.R2_WORKER_BASE || "").replace(/\/$/, "");
-  const secret = process.env.SIGNING_SECRET || "";
-  if (!base || !secret) return null;
-  let path = String(p || "").trim().replace(/^\/+/, "");
-  if (!path) return null;
+  const raw = String(p || "").trim();
+  if (!raw) return null;
+  const signed = signWorkerPath(raw, hours);
+  if (signed) return signed.url;
 
-  /* Ours, or nothing. Plenty of uploaded rows carry a direct_url pointing at
-     somebody else's host — net51.cc and the like — and handing one of those
-     back here would be the opposite of the point: the caller asked whether WE
-     have the stream. A foreign URL is not an answer, it is the fallback the
-     caller already has. */
-  if (/^https?:\/\//i.test(path)) {
+  if (/^https?:\/\//i.test(raw)) {
     let host = "";
-    try { host = new URL(path).hostname.toLowerCase(); } catch { return null; }
+    try { host = new URL(raw).hostname.toLowerCase(); } catch { return null; }
     const base = (process.env.R2_WORKER_BASE || "").replace(/^https?:\/\//, "").replace(/\/.*$/, "").toLowerCase();
     const ours = host === base || /(^|\.)1anchormovies\.(buzz|live)$/.test(host) || /\.r2\.dev$/.test(host);
-    return ours ? path : null;
+    return ours ? raw : null;
   }
-  if (!path.includes("/")) path = `movies/${path}/master.m3u8`;
-  else if (!path.endsWith(".m3u8")) path = `${path.replace(/\/+$/, "")}/master.m3u8`;
-  const objPath = path.startsWith("b2/") ? path.slice(3) : path;
-  const prefix = objPath.split("/").slice(0, 2).join("/");
-  const exp = Math.floor(Date.now() / 1000) + Math.min(Math.max(hours, 1), 168) * 3600;
-  const sig = crypto.createHmac("sha256", secret).update(`${prefix}:${exp}`).digest("hex");
-  return `${base.startsWith("http") ? base : "https://" + base}/${path}?t=${exp}.${sig}`;
+  return null;
 }
 
 app.get("/api/own-stream", async (req, res) => {
@@ -1821,6 +1860,74 @@ app.get("/api/download-link", (req, res) => {
   const sig = crypto.createHmac("sha256", secret).update(`${prefix}:${exp}`).digest("hex");
   const url = `${base.startsWith("http") ? base : "https://" + base}/${p.split("/").map(encodeURIComponent).join("/")}?t=${exp}.${sig}`;
   res.json({ success: true, url, expiresAt: exp * 1000 });
+});
+
+// Permanent redirect route for Drive / R2 / B2 files:
+//   https://api.1anchormovies.buzz/api/permanent/drive/<fileId>/<filename>
+// Never expires; mints a fresh 24h Cloudflare Worker token and 302-redirects
+// straight to stream.1anchormovies.buzz (0 video bytes pass through the VPS).
+app.get(/^\/api\/permanent\/(.+)$/, (req, res) => {
+  let rawPath = req.params[0] || "";
+  try { rawPath = decodeURIComponent(rawPath); } catch { /* keep raw */ }
+  const signed = signWorkerPath(rawPath, req.query.hours || 24);
+  if (!signed) return res.status(400).json({ success: false, error: "invalid permanent path" });
+  res.setHeader("Cache-Control", "no-store");
+  return res.redirect(302, signed.url);
+});
+
+// Resolve dl.1anchormovies.*/d/... or expired stream.1anchormovies.* links
+// directly into a fresh 24h Cloudflare stream URL (<1ms local HMAC signing,
+// 0 video bytes touch the VPS, works even if dl.1anchormovies.buzz is busy).
+const _directResolveCache = new Map();
+app.get("/api/resolve-direct", async (req, res) => {
+  const raw = String(req.query.url || "").trim();
+  if (!raw) return res.status(400).json({ success: false, error: "url required" });
+
+  const localSigned = signWorkerPath(raw, req.query.hours || 24);
+  if (localSigned) {
+    const encodedPerm = localSigned.path.split("/").map((s) => encodeURIComponent(s)).join("/");
+    const origin = `${req.protocol}://${req.get("host")}`;
+    return res.json({
+      success: true,
+      url: localSigned.url,
+      permanentPath: localSigned.path,
+      permanentUrl: `${origin}/api/permanent/${encodedPerm}`,
+      expiresAt: localSigned.expiresAt,
+      local: true,
+    });
+  }
+
+  let parsed;
+  try { parsed = new URL(raw); } catch {
+    return res.status(400).json({ success: false, error: "invalid url" });
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (parsed.protocol !== "https:" || !/^(?:dl|stream)\.1anchormovies\.(?:buzz|live)$/i.test(host)) {
+    return res.status(400).json({ success: false, error: "unsupported host" });
+  }
+  if (/^stream\./i.test(host)) return res.json({ success: true, url: raw, cached: true });
+
+  const cached = _directResolveCache.get(raw);
+  if (cached && Date.now() - cached.at < 30 * 60_000) {
+    return res.json({ success: true, url: cached.url, cached: true });
+  }
+  try {
+    let r = await fetch(raw, { method: "HEAD", redirect: "manual", signal: AbortSignal.timeout(4000) });
+    if (r.status === 405) {
+      r = await fetch(raw, { method: "GET", redirect: "manual", signal: AbortSignal.timeout(4000) });
+      try { await r.body?.cancel(); } catch { /* ignore */ }
+    }
+    const loc = r.headers.get("location");
+    if (loc && /^https:\/\//i.test(loc)) {
+      const target = new URL(loc, raw).toString();
+      if (_directResolveCache.size > 500) _directResolveCache.clear();
+      _directResolveCache.set(raw, { url: target, at: Date.now() });
+      return res.json({ success: true, url: target });
+    }
+    res.json({ success: true, url: raw });
+  } catch (e) {
+    res.status(502).json({ success: false, error: e.message });
+  }
 });
 
 const BCCI_HEADERS = {
