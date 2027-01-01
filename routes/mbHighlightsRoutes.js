@@ -55,7 +55,7 @@ export function normalizeMovieboxHighlightList(items = [], sportType = 'cricket'
       releaseDate: String(raw?.releaseDate || ''),
       duration: Number(raw?.duration || vAddr?.duration || 0) || 0,
       genre: String(raw?.genre || ''),
-      cover: String(raw?.cover?.url || raw?.trailer?.cover?.url || ''),
+      cover: String(raw?.trailer?.cover?.url || raw?.cover?.url || ''),
       detailPath: String(raw?.detailPath || ''),
       width: Number(vAddr?.width || 0) || 0,
       height: Number(vAddr?.height || 0) || 0,
