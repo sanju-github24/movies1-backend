@@ -57,6 +57,7 @@ import {
   normalizeEspnSummary,
   matchFootballByTitle,
 } from '../routes/footballRoutes.js';
+import { normalizeMovieboxHighlightList } from '../routes/mbHighlightsRoutes.js';
 
 test('formatRuntime formats minutes concisely', () => {
   assert.equal(formatRuntime(119), '1h 59m');
@@ -790,4 +791,25 @@ test('footballRoutes normalizes ESPN events, full-time scorecards, lineups, stat
   assert.equal(summary?.lineups.home?.starters[0].goals, 2);
   assert.equal(summary?.lineups.away?.subs[0].subbedIn, true);
   assert.equal(summary?.timeline[0].kind, 'goal');
+});
+
+test('mbHighlightsRoutes normalizes and deduplicates MovieBox cricket highlights cleanly', () => {
+  const list = normalizeMovieboxHighlightList([
+    {
+      subjectId: '9185464841794998800',
+      title: 'Brisbane Heat v Adelaide Strikers | Match 15 Highlights | #BBL16',
+      description: 'BBL highlights',
+      releaseDate: '2026-12-28',
+      duration: 185,
+      cover: { url: 'https://pbcdnw.aoneroom.com/cover.jpg' },
+      trailer: { videoAddress: { width: 1920, height: 1080, duration: 185 } },
+    },
+    {
+      subjectId: '9185464841794998800',
+      title: 'Duplicate ignored',
+    },
+  ]);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].subjectId, '9185464841794998800');
+  assert.equal(list[0].duration, 185);
 });

@@ -728,4 +728,29 @@ router.get('/:key/sub/:idx.vtt', async (req, res) => {
     }
 });
 
+export async function fetchTvSubjectResources(subjectId) {
+    const id = String(subjectId || '').trim();
+    if (!/^\d{5,30}$/.test(id)) return null;
+    await ensureToken();
+    let d = await tv('/wefeed-tv-bff/subject/play-info/v2', { params: { subjectId: id, vipLevel: '2' } });
+    if (d.code === 401 || /jwt|token/i.test(String(d.message || ''))) {
+        tvToken = '';
+        await ensureToken();
+        d = await tv('/wefeed-tv-bff/subject/play-info/v2', { params: { subjectId: id, vipLevel: '2' } });
+    }
+    const resources = (Array.isArray(d?.data?.resources) ? d.data.resources : [])
+        .filter((x) => /^https:\/\//i.test(x?.url || ''))
+        .sort((a, b) => (parseInt(b.resolution, 10) || 0) - (parseInt(a.resolution, 10) || 0));
+    return {
+        subjectId: id,
+        title: String(d?.data?.title || ''),
+        resources: resources.map((x) => ({
+            url: x.url,
+            resolution: String(x.resolution || ''),
+            codec: String(x.codec || ''),
+            duration: Number(x.duration || 0),
+        })),
+    };
+}
+
 export default router;
