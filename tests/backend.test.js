@@ -42,6 +42,13 @@ import {
   pickHubcloudLink,
   extractHubcloudNextUrl,
 } from '../routes/hdhubRoutes.js';
+import {
+  extractBalancedJson,
+  normalizeCricbuzzMatchesBlob,
+  normalizeCricbuzzScorecard,
+  parseCricinfoRssXml,
+  matchCricbuzzByTitle,
+} from '../routes/cricbuzzRoutes.js';
 
 test('formatRuntime formats minutes concisely', () => {
   assert.equal(formatRuntime(119), '1h 59m');
@@ -493,4 +500,99 @@ test('hdhubRoutes handles relative search permalinks and HubCloud /box/ links', 
     extractHubcloudNextUrl(boxPageHtml, 'https://hubcloud.mov/box/lnw1h6tifc0vcg9'),
     'https://hubcloud.mov/box/lnw1h6tifc0vcg9?t=5aa61e33',
   );
+});
+
+test('cricbuzzRoutes parses live/completed matches, scorecards, XML feeds, and title matches cleanly', () => {
+  const matchesBlob = JSON.stringify({
+    matches: [{
+      matchType: 'League',
+      seriesMatches: [{
+        seriesAdWrapper: {
+          seriesId: 12731,
+          seriesName: 'Big Bash League 2026-27',
+          matches: [{
+            matchInfo: {
+              matchId: 167571,
+              seriesId: 12731,
+              seriesName: 'Big Bash League 2026-27',
+              matchDesc: '20th Match',
+              matchFormat: 'T20',
+              state: 'Complete',
+              status: 'Brisbane Heat won by 8 wkts',
+              team1: { teamId: 194, teamName: 'Hobart Hurricanes', teamSName: 'HBH' },
+              team2: { teamId: 193, teamName: 'Brisbane Heat', teamSName: 'BRH' },
+              venueInfo: { ground: 'Bellerive Oval', city: 'Hobart' },
+            },
+            matchScore: {
+              team1Score: { inngs1: { inningsId: 1, runs: 155, wickets: 7, overs: 20 } },
+              team2Score: { inngs1: { inningsId: 2, runs: 159, wickets: 2, overs: 17.4 } },
+            },
+          }],
+        },
+      }],
+    }],
+  });
+
+  const list = normalizeCricbuzzMatchesBlob(matchesBlob);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].isFinished, true);
+  assert.equal(list[0].scoreSummary, 'HBH 155/7 (20) · BRH 159/2 (17.4)');
+  assert.equal(matchCricbuzzByTitle('Hobart Hurricanes vs Brisbane Heat', list)?.matchId, '167571');
+  assert.equal(matchCricbuzzByTitle('HBH vs BRH (BBL)', list)?.matchId, '167571');
+
+  const scBlob = JSON.stringify({
+    matchHeader: {
+      matchId: 167571,
+      matchDescription: '20th Match',
+      matchFormat: 'T20',
+      seriesName: 'Big Bash League 2026-27',
+      state: 'Complete',
+      status: 'Brisbane Heat won by 8 wkts',
+      team1: { id: 194, name: 'Hobart Hurricanes', shortName: 'HBH' },
+      team2: { id: 193, name: 'Brisbane Heat', shortName: 'BRH' },
+    },
+    scoreCard: [{
+      inningsId: 1,
+      batTeamDetails: {
+        batTeamId: 194,
+        batTeamName: 'Hobart Hurricanes',
+        batTeamShortName: 'HBH',
+        batsmenData: {
+          bat_1: { batId: 10, batName: 'Shai Hope', runs: 2, balls: 5, fours: 0, sixes: 0, strikeRate: 40, outDesc: 'c x b y' },
+          bat_2: { batId: 11, batName: 'Adam Zampa', runs: 0, balls: 0, fours: 0, sixes: 0, strikeRate: 0, outDesc: '' },
+        },
+      },
+      bowlTeamDetails: {
+        bowlersData: {
+          bowl_1: { bowlerId: 20, bowlName: 'Xavier Bartlett', overs: 4, maidens: 0, runs: 33, wickets: 2, economy: 8.2 },
+        },
+      },
+      scoreDetails: { runs: 155, wickets: 7, overs: 20, runRate: 7.75 },
+      extrasData: { total: 5, wides: 2, noBalls: 0, byes: 1, legByes: 2, penalty: 0 },
+      wicketsData: { wkt_1: { batId: 10, batName: 'Shai Hope', wktNbr: 1, wktOver: 2.2, wktRuns: 12 } },
+    }],
+  });
+  const miniBlob = JSON.stringify({
+    miniscore: {
+      inningsId: 2,
+      batTeam: { teamId: 193, teamScore: 159, teamWkts: 2 },
+      overs: 17.4,
+      recentOvsStats: '1 0 1 4',
+      batsmanStriker: { id: 53786, name: 'Hugh Weibgen', runs: 76, balls: 47, fours: 6, sixes: 3, strikeRate: '161.70' },
+      bowlerStriker: { id: 13794, name: 'Rishad Hossain', overs: 3, maidens: 0, runs: 29, wickets: 1, economy: 9.67 },
+    },
+  });
+
+  const sc = normalizeCricbuzzScorecard(scBlob, miniBlob, '167571');
+  assert.equal(sc?.ok, true);
+  assert.equal(sc?.innings[0].batsmen.length, 1);
+  assert.equal(sc?.innings[0].didNotBat.length, 1);
+  assert.equal(sc?.innings[0].bowlers[0].wickets, 2);
+  assert.equal(sc?.miniscore?.striker?.name, 'Hugh Weibgen');
+
+  const xml = `<rss><channel><item><title>Brisbane Heat 159/2 * v Hobart Hurricanes 155/7 </title><link>http://www.cricinfo.com/ci/engine/match/1545517.html?CMP=OTC-RSS</link><description>Brisbane Heat 159/2 * v Hobart Hurricanes 155/7</description></item></channel></rss>`;
+  const parsedXml = parseCricinfoRssXml(xml);
+  assert.equal(parsedXml.length, 1);
+  assert.equal(parsedXml[0].matchId, '1545517');
+  assert.equal(extractBalancedJson('prefix{"a":[1,2]}suffix', 6), '{"a":[1,2]}');
 });
