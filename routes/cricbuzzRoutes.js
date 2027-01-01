@@ -8,6 +8,10 @@ const router = express.Router();
 const CRICBUZZ_LIVE_URL = 'https://www.cricbuzz.com/cricket-match/live-scores';
 const CRICBUZZ_RECENT_URL = 'https://www.cricbuzz.com/cricket-match/live-scores/recent-matches';
 const CRICBUZZ_UPCOMING_URL = 'https://www.cricbuzz.com/cricket-match/live-scores/upcoming-matches';
+const CRICBUZZ_SCHEDULE_ALL_URL = 'https://www.cricbuzz.com/cricket-schedule/upcoming-series/all';
+const CRICBUZZ_SCHEDULE_LEAGUE_URL = 'https://www.cricbuzz.com/cricket-schedule/upcoming-series/league';
+const CRICBUZZ_SCHEDULE_INTL_URL = 'https://www.cricbuzz.com/cricket-schedule/upcoming-series/international';
+const CRICBUZZ_SCHEDULE_WOMEN_URL = 'https://www.cricbuzz.com/cricket-schedule/upcoming-series/women';
 const CRICINFO_XML_URL = 'https://static.cricinfo.com/rss/livescores.xml';
 
 const CB_HEADERS = {
@@ -205,34 +209,225 @@ export function normalizeCricbuzzMatchesBlob(blob) {
   return out;
 }
 
+export function normalizeCricbuzzScheduleBlob(blob) {
+  const arr = findJsonAtKey(blob, /"matchScheduleMap"\s*:\s*\[/);
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  for (const dayEntry of arr) {
+    const day = dayEntry?.scheduleAdWrapper || dayEntry;
+    const scheduleDate = String(day?.date || '').trim();
+    const groups = Array.isArray(day?.matchScheduleList) ? day.matchScheduleList : [];
+    for (const grp of groups) {
+      const seriesId = grp?.seriesId ? String(grp.seriesId) : '';
+      const seriesName = String(grp?.seriesName || '').trim();
+      const category = String(grp?.seriesCategory || 'League').trim() || 'League';
+      const matches = Array.isArray(grp?.matchInfo) ? grp.matchInfo : [];
+      for (const info of matches) {
+        if (!info?.matchId) continue;
+        const t1Short = info.team1?.teamSName || info.team1?.teamName || '';
+        const t2Short = info.team2?.teamSName || info.team2?.teamName || '';
+        out.push({
+          matchId: String(info.matchId),
+          seriesId: info.seriesId ? String(info.seriesId) : seriesId,
+          seriesName,
+          category,
+          matchDesc: String(info.matchDesc || ''),
+          matchFormat: String(info.matchFormat || ''),
+          state: 'Preview',
+          status: scheduleDate || 'Scheduled',
+          scheduleDate,
+          isLive: false,
+          isFinished: false,
+          isUpcoming: true,
+          startDate: info.startDate ? Number(info.startDate) : null,
+          endDate: info.endDate ? Number(info.endDate) : null,
+          venue: {
+            ground: String(info.venueInfo?.ground || ''),
+            city: String(info.venueInfo?.city || ''),
+            country: String(info.venueInfo?.country || ''),
+          },
+          team1: {
+            id: info.team1?.teamId ? String(info.team1.teamId) : '',
+            name: String(info.team1?.teamName || t1Short),
+            shortName: String(t1Short),
+            imageId: info.team1?.imageId || null,
+            innings: [],
+            scoreText: '',
+          },
+          team2: {
+            id: info.team2?.teamId ? String(info.team2.teamId) : '',
+            name: String(info.team2?.teamName || t2Short),
+            shortName: String(t2Short),
+            imageId: info.team2?.imageId || null,
+            innings: [],
+            scoreText: '',
+          },
+          scoreSummary: '',
+          cricbuzzUrl: `https://www.cricbuzz.com/live-cricket-scorecard/${info.matchId}/match`,
+        });
+      }
+    }
+  }
+  return out;
+}
+
+export function buildSeriesGroups(allMatches = []) {
+  const map = new Map();
+  const recentCutoff = Date.now() - 48 * 3600_000;
+  for (const m of allMatches) {
+    if (!m?.seriesName) continue;
+    const key = m.seriesId ? `id:${m.seriesId}` : `name:${m.seriesName.toLowerCase()}`;
+    if (!map.has(key)) {
+      map.set(key, {
+        seriesId: m.seriesId || '',
+        seriesName: m.seriesName,
+        category: m.category || 'Cricket',
+        liveCount: 0,
+        upcomingCount: 0,
+        recentCount: 0,
+        matches: [],
+      });
+    }
+    const entry = map.get(key);
+    if (!entry.category || entry.category === 'Cricket') entry.category = m.category || entry.category;
+    if (m.isLive) entry.liveCount += 1;
+    else if (m.isFinished) entry.recentCount += 1;
+    else entry.upcomingCount += 1;
+    entry.matches.push(m);
+  }
+
+  return [...map.values()]
+    .map((grp) => {
+      grp.matches.sort((a, b) => {
+        if (a.isLive !== b.isLive) return a.isLive ? -1 : 1;
+        if (a.isUpcoming !== b.isUpcoming) return a.isUpcoming ? -1 : 1;
+        return (a.startDate || a.endDate || 0) - (b.startDate || b.endDate || 0);
+      });
+      const latestTs = grp.matches.reduce((mx, x) => Math.max(mx, x.endDate || x.startDate || 0), 0);
+      return { ...grp, _latestTs: latestTs };
+    })
+    .filter((grp) => grp.liveCount > 0 || grp.upcomingCount > 0 || grp._latestTs >= recentCutoff)
+    .sort((a, b) => {
+      if ((b.liveCount > 0) !== (a.liveCount > 0)) return b.liveCount > 0 ? 1 : -1;
+      if ((b.upcomingCount > 0) !== (a.upcomingCount > 0)) return b.upcomingCount > 0 ? 1 : -1;
+      const aNext = a.matches.find((m) => m.isUpcoming)?.startDate || a._latestTs || Number.MAX_SAFE_INTEGER;
+      const bNext = b.matches.find((m) => m.isUpcoming)?.startDate || b._latestTs || Number.MAX_SAFE_INTEGER;
+      return aNext - bNext;
+    })
+    .map(({ _latestTs, ...rest }) => rest);
+}
+
 const TEAM_ALIASES = {
-  sa: 'south africa', rsa: 'south africa',
-  wi: 'west indies', windies: 'west indies',
+  ind: 'india', aus: 'australia', eng: 'england', nz: 'new zealand',
+  sa: 'south africa', rsa: 'south africa', pak: 'pakistan', sl: 'sri lanka',
+  ban: 'bangladesh', afg: 'afghanistan', zim: 'zimbabwe', ire: 'ireland',
+  sco: 'scotland', ned: 'netherlands', nep: 'nepal', uae: 'united arab emirates',
+  usa: 'united states', oma: 'oman', can: 'canada', nam: 'namibia',
+  wi: 'west indies', windies: 'west indies', png: 'papua new guinea',
   indw: 'india women', 'india w': 'india women',
-  rsaw: 'south africa women', 'south africa w': 'south africa women',
+  rsaw: 'south africa women', saw: 'south africa women', 'south africa w': 'south africa women',
   ausw: 'australia women', 'australia w': 'australia women',
   engw: 'england women', 'england w': 'england women',
   nzw: 'new zealand women', 'new zealand w': 'new zealand women',
   slw: 'sri lanka women', 'sri lanka w': 'sri lanka women',
-  uae: 'united arab emirates', usa: 'united states',
+  banw: 'bangladesh women', 'bangladesh w': 'bangladesh women',
+  pakw: 'pakistan women', 'pakistan w': 'pakistan women',
+  wiw: 'west indies women', 'west indies w': 'west indies women',
+  falkw: 'falkland islands women', sthw: 'st helena women',
+  // Big Bash League (BBL)
   hbh: 'hobart hurricanes', brh: 'brisbane heat',
   sys: 'sydney sixers', mlr: 'melbourne renegades',
   ads: 'adelaide strikers', mls: 'melbourne stars',
   syt: 'sydney thunder', prs: 'perth scorchers',
-  csk: 'chennai super kings', mi: 'mumbai indians',
+  // Super Smash (NZ)
+  cen: 'central stags', cenh: 'central hinds',
+  cntbry: 'canterbury', cntw: 'canterbury magicians',
+  nd: 'northern districts', 'northern brave': 'northern districts',
+  akl: 'auckland', 'auckland aces': 'auckland', aklw: 'auckland hearts',
+  wel: 'wellington', 'wellington firebirds': 'wellington', welw: 'wellington blaze',
+  otg: 'otago', 'otago volts': 'otago', otgw: 'otago sparks',
+  // IPL & WPL
+  csk: 'chennai super kings', mi: 'mumbai indians', mum: 'mumbai indians',
   rcb: 'royal challengers bengaluru', kkr: 'kolkata knight riders',
   srh: 'sunrisers hyderabad', rr: 'rajasthan royals',
   dc: 'delhi capitals', pbks: 'punjab kings',
   gt: 'gujarat titans', lsg: 'lucknow super giants',
+  miw: 'mumbai indians women', mumw: 'mumbai indians women',
+  dcw: 'delhi capitals women', rcbw: 'royal challengers bengaluru women',
+  ggw: 'gujarat giants', upw: 'up warriorz',
+  // SA20, ILT20, PSL
+  mict: 'mi cape town', pr: 'paarl royals', jsk: 'joburg super kings',
+  dsg: 'durban super giants', sec: 'sunrisers eastern cape', pc: 'pretoria capitals',
+  adkr: 'abu dhabi knight riders', dcv: 'desert vipers', dub: 'dubai capitals',
+  gug: 'gulf giants', mie: 'mi emirates', sw: 'sharjah warriorz',
+  lhq: 'lahore qalandars', krk: 'karachi kings', isd: 'islamabad united',
+  psz: 'peshawar zalmi', qtg: 'quetta gladiators', msz: 'multan sultans',
 };
+
+const GENERIC_TEAM_STOPWORDS = new Set([
+  'cricket', 'club', 'province', 'team', 'united', 'city', 'super', 'kings',
+  'royals', 'giants', 'capitals', 'riders', 'warriors', 'warriorz', 'knights',
+  'strikers', 'thunder', 'stars', 'heat', 'sixers', 'hurricanes', 'scorchers',
+  'renegades', 'smash', 'districts', 'central', 'northern', 'southern', 'eastern',
+  'western', 'stags', 'firebirds', 'volts', 'aces', 'brave', 'hearts', 'blaze',
+  'sparks', 'hinds', 'magicians', 'indians', 'chargers', 'tigers', 'lions',
+  'eagles', 'falcons', 'wolves', 'panthers', 'titans', 'challengers', 'royal',
+  'knight', 'sunrisers', 'state', 'xi', 'women', 'woman', 'ladies', 'female',
+  'wom', 'men', 'tour', 'of', 'league', 'trophy', 'cup', 'series', 'match',
+]);
 
 function normSideText(s) {
   const clean = String(s || '')
     .toLowerCase()
+    .replace(/['’]/g, '')
     .replace(/\([^)]*\)/g, ' ')
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
   return TEAM_ALIASES[clean] || clean;
+}
+
+function stripQualifiers(normStr) {
+  return String(normStr || '')
+    .replace(/\b(?:women|woman|female|ladies|wom|u19|under 19|u 19|w)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractQualifiers(str = '') {
+  const s = String(str || '').toLowerCase();
+  const isWomen = /\b(?:women'?s?|woman|female|ladies|wom)\b/i.test(s)
+    || /\b(?:ind|rsa|sa|aus|eng|nz|sl|ban|pak|wi|zim|ire|sco|ned|falk|sth|cen|akl|wel|otg|mi|mum|dc|rcb|gg|up)w\b/i.test(s)
+    || /\b(?:india|south africa|australia|england|new zealand|sri lanka|bangladesh|pakistan|west indies|hinds|magicians|hearts|blaze|sparks|warriorz)\s+(?:w|women)\b/i.test(s)
+    || /\b(?:central hinds|canterbury magicians|auckland hearts|wellington blaze|otago sparks|up warriorz|gujarat giants)\b/i.test(s);
+  const isU19 = /\b(?:u-?19s?|under[- ]?19s?)\b/i.test(s);
+  const isATeam = /\b(?:india|australia|england|pakistan|south africa|new zealand|sri lanka|bangladesh|afghanistan|zimbabwe|west indies|ireland|shaheens|lions)\s+a\b/i.test(s);
+  return { isWomen, isU19, isATeam };
+}
+
+function hasWholePhrase(haystack, needle) {
+  if (!haystack || !needle) return false;
+  const h = ` ${haystack} `;
+  const n = ` ${needle} `;
+  return h.includes(n);
+}
+
+function extractFormatKeyword(str = '') {
+  const s = String(str || '').toLowerCase();
+  if (/\b(?:test|tests)\b/.test(s)) return 'TEST';
+  if (/\b(?:odi|odis|one day|list a)\b/.test(s)) return 'ODI';
+  if (/\b(?:t20i?|t-?20|twenty20)\b/.test(s)) return 'T20';
+  return '';
+}
+
+function extractMatchOrdinal(str = '') {
+  const s = String(str || '').toLowerCase();
+  const num = s.match(/\b(\d+)(?:st|nd|rd|th)\s*(?:match|t20i?|odi|test|game)?\b/);
+  if (num) return num[1];
+  if (/\bfinal\b/.test(s) && !/\bsemi\b/.test(s)) return 'final';
+  if (/\bsemi[- ]?final\b/.test(s)) return 'semifinal';
+  if (/\beliminator\b/.test(s)) return 'eliminator';
+  if (/\bqualifier\b/.test(s)) return 'qualifier';
+  return '';
 }
 
 function teamMatchesText(team, sideStr) {
@@ -240,43 +435,109 @@ function teamMatchesText(team, sideStr) {
   const sideNorm = normSideText(sideStr);
   const nameNorm = normSideText(team.name);
   const shortNorm = normSideText(team.shortName);
-  if (!sideNorm) return false;
-  if (sideNorm === nameNorm || sideNorm === shortNorm) return true;
-  if (nameNorm.length >= 4 && (sideNorm.includes(nameNorm) || nameNorm.includes(sideNorm))) return true;
-  const tokens = nameNorm.split(' ').filter((w) => w.length >= 4);
-  if (tokens.some((tok) => sideNorm.split(' ').includes(tok))) return true;
-  return false;
+  if (!sideNorm || !nameNorm) return false;
+
+  if (sideNorm === nameNorm || (shortNorm && sideNorm === shortNorm)) return true;
+
+  const sideCore = stripQualifiers(sideNorm);
+  const nameCore = stripQualifiers(nameNorm);
+  const shortCore = stripQualifiers(shortNorm);
+  if (!sideCore || !nameCore) return false;
+
+  if (sideCore === nameCore || (shortCore && sideCore === shortCore)) return true;
+  if (nameCore.length >= 4 && !GENERIC_TEAM_STOPWORDS.has(nameCore) && hasWholePhrase(sideCore, nameCore)) return true;
+  if (sideCore.length >= 4 && !GENERIC_TEAM_STOPWORDS.has(sideCore) && hasWholePhrase(nameCore, sideCore)) return true;
+
+  // Multi-word partial match: require distinctive (non-stopword) token match AND zero conflicting city/region nouns
+  const sideTokens = sideCore.split(' ').filter((w) => w.length >= 3 && !GENERIC_TEAM_STOPWORDS.has(w));
+  const nameTokens = nameCore.split(' ').filter((w) => w.length >= 3 && !GENERIC_TEAM_STOPWORDS.has(w));
+  if (!sideTokens.length || !nameTokens.length) return false;
+  const shared = sideTokens.filter((t) => nameTokens.includes(t));
+  if (!shared.length) return false;
+  const shorter = sideTokens.length <= nameTokens.length ? sideTokens : nameTokens;
+  return shared.length === shorter.length;
 }
 
-export function matchCricbuzzByTitle(title, matches = []) {
-  const raw = String(title || '').trim();
-  if (!raw || !Array.isArray(matches) || !matches.length) return null;
-  const now = Date.now();
-  const proximity = (m) => {
-    if (m.isLive) return -1;
-    const ts = Number(m.endDate || m.startDate || 0);
-    if (ts > 0) return Math.abs(ts - now);
-    return m.isFinished ? 1e12 : 2e12;
-  };
-  const parts = raw.split(/\s+(?:vs\.?|v)\s+/i);
-  if (parts.length >= 2) {
-    const a = parts[0].replace(/^.*?:\s*/, '').trim();
-    const b = parts[1].replace(/\s*[-–|:(].*$/, '').trim();
-    const ranked = matches
-      .filter((m) => (
-        (teamMatchesText(m.team1, a) && teamMatchesText(m.team2, b))
-        || (teamMatchesText(m.team1, b) && teamMatchesText(m.team2, a))
-      ))
-      .sort((x, y) => proximity(x) - proximity(y));
-    if (ranked[0]) return ranked[0];
+export function matchCricbuzzByTitle(titleOrItem, matches = []) {
+  const input = typeof titleOrItem === 'string'
+    ? { title: titleOrItem }
+    : (titleOrItem && typeof titleOrItem === 'object' ? titleOrItem : {});
+  const raw = String(input.title || input.name || '').trim();
+  const teamA = String(input.teamA || '').trim();
+  const teamB = String(input.teamB || '').trim();
+  const eventStr = String(input.event || input.seriesName || input.category || '').trim();
+  const startMs = Number(input.startMs || 0) || 0;
+  if ((!raw && (!teamA || !teamB)) || !Array.isArray(matches) || !matches.length) return null;
+
+  const fullContext = `${raw} ${eventStr} ${teamA} ${teamB}`.trim();
+  const queryQual = extractQualifiers(fullContext);
+  const queryFormat = extractFormatKeyword(fullContext);
+  const queryOrd = extractMatchOrdinal(fullContext);
+  const eventNorm = normSideText(eventStr);
+  const eventTokens = eventNorm.split(' ').filter((w) => w.length >= 4 && !GENERIC_TEAM_STOPWORDS.has(w) && !/^\d+$/.test(w));
+
+  let sideA = teamA;
+  let sideB = teamB;
+  if (!sideA || !sideB) {
+    const parts = raw.split(/\s+(?:vs\.?|v)\s+/i);
+    if (parts.length >= 2) {
+      sideA = parts[0].replace(/^.*?:\s*/, '').trim();
+      sideB = parts[1].replace(/\s*[-–|:(].*$/, '').trim();
+    }
   }
-  const low = normSideText(raw);
-  const direct = matches.filter((m) => {
-    const n1 = normSideText(m.team1?.name);
-    const n2 = normSideText(m.team2?.name);
-    return n1.length >= 4 && n2.length >= 4 && low.includes(n1) && low.includes(n2);
-  }).sort((x, y) => proximity(x) - proximity(y));
-  return direct[0] || null;
+
+  const refTime = startMs || Date.now();
+  const scored = [];
+  for (const m of matches) {
+    const mQual = extractQualifiers(`${m.seriesName || ''} ${m.team1?.name || ''} ${m.team1?.shortName || ''} ${m.team2?.name || ''} ${m.team2?.shortName || ''}`);
+    if (queryQual.isWomen !== mQual.isWomen) continue;
+    if (queryQual.isU19 !== mQual.isU19) continue;
+    if (queryQual.isATeam !== mQual.isATeam) continue;
+
+    let teamMatched = false;
+    if (sideA && sideB) {
+      teamMatched = (teamMatchesText(m.team1, sideA) && teamMatchesText(m.team2, sideB))
+        || (teamMatchesText(m.team1, sideB) && teamMatchesText(m.team2, sideA));
+    }
+    if (!teamMatched && raw) {
+      const lowCore = stripQualifiers(normSideText(raw));
+      const n1 = stripQualifiers(normSideText(m.team1?.name));
+      const n2 = stripQualifiers(normSideText(m.team2?.name));
+      if (n1.length >= 4 && n2.length >= 4 && !GENERIC_TEAM_STOPWORDS.has(n1) && !GENERIC_TEAM_STOPWORDS.has(n2)) {
+        teamMatched = hasWholePhrase(lowCore, n1) && hasWholePhrase(lowCore, n2);
+      }
+    }
+    if (!teamMatched) continue;
+
+    const mFormat = extractFormatKeyword(`${m.matchFormat || ''} ${m.matchDesc || ''}`);
+    if (queryFormat && mFormat && queryFormat !== mFormat) continue;
+
+    let score = 100;
+    const mOrd = extractMatchOrdinal(`${m.matchDesc || ''} ${m.status || ''}`);
+    if (queryOrd && mOrd) {
+      if (queryOrd === mOrd) score += 60;
+      else score -= 80;
+    }
+
+    if (eventTokens.length && m.seriesName) {
+      const sNorm = normSideText(m.seriesName);
+      const hits = eventTokens.filter((t) => hasWholePhrase(sNorm, t)).length;
+      if (hits > 0) score += hits * 35;
+      else score -= 15;
+    }
+
+    if (m.isLive) score += 25;
+    else if (m.isFinished) score += 5;
+
+    const ts = Number(m.startDate || m.endDate || 0);
+    const diffHours = ts > 0 ? Math.abs(ts - refTime) / 3600_000 : 168;
+    score -= Math.min(diffHours, 240) * 0.2;
+
+    scored.push({ m, score, diffHours });
+  }
+
+  scored.sort((a, b) => b.score - a.score || a.diffHours - b.diffHours);
+  return scored[0] && scored[0].score > 20 ? scored[0].m : null;
 }
 
 async function fetchText(url, timeoutMs = 9000) {
@@ -300,10 +561,23 @@ export async function fetchCricbuzzMatches({ force = false } = {}) {
       return _matchesCache.data;
     }
 
-    const [liveHtml, recentHtml, upcomingHtml, xmlText] = await Promise.allSettled([
+    const [
+      liveHtml,
+      recentHtml,
+      upcomingHtml,
+      schedLeagueHtml,
+      schedIntlHtml,
+      schedWomenHtml,
+      schedAllHtml,
+      xmlText,
+    ] = await Promise.allSettled([
       fetchText(CRICBUZZ_LIVE_URL),
       fetchText(CRICBUZZ_RECENT_URL),
       fetchText(CRICBUZZ_UPCOMING_URL),
+      fetchText(CRICBUZZ_SCHEDULE_LEAGUE_URL),
+      fetchText(CRICBUZZ_SCHEDULE_INTL_URL),
+      fetchText(CRICBUZZ_SCHEDULE_WOMEN_URL),
+      fetchText(CRICBUZZ_SCHEDULE_ALL_URL),
       fetchText(CRICINFO_XML_URL, 6000),
     ]);
 
@@ -316,21 +590,45 @@ export async function fetchCricbuzzMatches({ force = false } = {}) {
     const upcomingItems = upcomingHtml.status === 'fulfilled'
       ? normalizeCricbuzzMatchesBlob(extractNextFBlob(upcomingHtml.value))
       : [];
+    const scheduleItems = [schedAllHtml, schedLeagueHtml, schedIntlHtml, schedWomenHtml]
+      .flatMap((res) => (res.status === 'fulfilled' ? normalizeCricbuzzScheduleBlob(extractNextFBlob(res.value)) : []));
     const xmlItems = xmlText.status === 'fulfilled'
       ? parseCricinfoRssXml(xmlText.value)
       : [];
 
     const byId = new Map();
-    for (const m of upcomingItems) byId.set(m.matchId, m);
-    for (const m of recentItems) byId.set(m.matchId, m);
-    for (const m of liveItems) byId.set(m.matchId, m); // live view takes freshest precedence
+    const mergeItem = (m) => {
+      const prev = byId.get(m.matchId);
+      if (!prev) {
+        byId.set(m.matchId, m);
+        return;
+      }
+      byId.set(m.matchId, {
+        ...m,
+        seriesId: m.seriesId || prev.seriesId || '',
+        seriesName: m.seriesName || prev.seriesName || '',
+        category: (m.category && m.category !== 'Cricket') ? m.category : (prev.category || m.category || 'Cricket'),
+        scheduleDate: m.scheduleDate || prev.scheduleDate || '',
+        startDate: m.startDate || prev.startDate || null,
+        endDate: m.endDate || prev.endDate || null,
+        team1: { ...prev.team1, ...m.team1, imageId: m.team1?.imageId || prev.team1?.imageId || null },
+        team2: { ...prev.team2, ...m.team2, imageId: m.team2?.imageId || prev.team2?.imageId || null },
+      });
+    };
+    for (const m of scheduleItems) mergeItem(m);
+    for (const m of upcomingItems) mergeItem(m);
+    for (const m of recentItems) mergeItem(m);
+    for (const m of liveItems) mergeItem(m); // live view takes freshest precedence
 
     const all = [...byId.values()];
     const live = all.filter((m) => m.isLive);
     const recent = all
       .filter((m) => m.isFinished && !m.isLive)
       .sort((a, b) => (b.endDate || b.startDate || 0) - (a.endDate || a.startDate || 0));
-    const upcoming = all.filter((m) => m.isUpcoming && !m.isLive && !m.isFinished);
+    const upcoming = all
+      .filter((m) => m.isUpcoming && !m.isLive && !m.isFinished)
+      .sort((a, b) => (a.startDate || a.endDate || 0) - (b.startDate || b.endDate || 0));
+    const series = buildSeriesGroups(all);
 
     const payload = {
       ok: true,
@@ -338,6 +636,7 @@ export async function fetchCricbuzzMatches({ force = false } = {}) {
       live,
       recent,
       upcoming,
+      series,
       xmlFeed: xmlItems,
     };
 
@@ -582,7 +881,7 @@ router.get('/matches', async (req, res) => {
     res.json(data);
   } catch (err) {
     console.warn('[cricbuzz] /matches error:', err.message);
-    res.status(502).json({ ok: false, live: [], recent: [], upcoming: [], error: err.message });
+    res.status(502).json({ ok: false, live: [], recent: [], upcoming: [], series: [], error: err.message });
   }
 });
 
@@ -602,7 +901,12 @@ router.get('/scorecard', async (req, res) => {
     let matchId = String(req.query.matchId || req.query.id || '').trim();
     if (!matchId && req.query.title) {
       const matches = await fetchCricbuzzMatches();
-      const hit = matchCricbuzzByTitle(String(req.query.title), [
+      const hit = matchCricbuzzByTitle({
+        title: String(req.query.title || ''),
+        event: String(req.query.event || ''),
+        teamA: String(req.query.teamA || ''),
+        teamB: String(req.query.teamB || ''),
+      }, [
         ...(matches.live || []),
         ...(matches.recent || []),
         ...(matches.upcoming || []),

@@ -45,6 +45,8 @@ import {
 import {
   extractBalancedJson,
   normalizeCricbuzzMatchesBlob,
+  normalizeCricbuzzScheduleBlob,
+  buildSeriesGroups,
   normalizeCricbuzzScorecard,
   parseCricinfoRssXml,
   matchCricbuzzByTitle,
@@ -595,4 +597,101 @@ test('cricbuzzRoutes parses live/completed matches, scorecards, XML feeds, and t
   assert.equal(parsedXml.length, 1);
   assert.equal(parsedXml[0].matchId, '1545517');
   assert.equal(extractBalancedJson('prefix{"a":[1,2]}suffix', 6), '{"a":[1,2]}');
+});
+
+test('cricbuzzRoutes parses upcoming series schedule blobs, groups active series, and prevents false mismatches', () => {
+  const futureStart = Date.now() + 12 * 3600_000;
+  const schedBlob = JSON.stringify({
+    matchScheduleMap: [{
+      scheduleAdWrapper: {
+        date: 'SAT, JAN 02 2027',
+        longDate: String(futureStart),
+        matchScheduleList: [{
+          seriesId: 13347,
+          seriesName: 'Super Smash 2026-27',
+          seriesCategory: 'League',
+          matchInfo: [{
+            matchId: 175881,
+            seriesId: 13347,
+            matchDesc: '7th Match',
+            matchFormat: 'T20',
+            startDate: String(futureStart),
+            endDate: String(futureStart + 4 * 3600_000),
+            team1: { teamId: 156, teamName: 'Central Stags', teamSName: 'CEN', imageId: 172223 },
+            team2: { teamId: 312, teamName: 'Canterbury', teamSName: 'CNTBRY', imageId: 172362 },
+            venueInfo: { ground: 'Pukekura Park', city: 'New Plymouth', country: 'New Zealand' },
+          }],
+        }],
+      },
+    }],
+  });
+
+  const scheduled = normalizeCricbuzzScheduleBlob(schedBlob);
+  assert.equal(scheduled.length, 1);
+  assert.equal(scheduled[0].seriesName, 'Super Smash 2026-27');
+  assert.equal(scheduled[0].scheduleDate, 'SAT, JAN 02 2027');
+  assert.equal(scheduled[0].isUpcoming, true);
+
+  const menIndiaVsSa = {
+    matchId: '101',
+    seriesName: 'India tour of South Africa 2026',
+    matchDesc: '1st ODI',
+    matchFormat: 'ODI',
+    isLive: true,
+    team1: { name: 'India', shortName: 'IND' },
+    team2: { name: 'South Africa', shortName: 'SA' },
+  };
+  const womenIndiaVsSa = {
+    matchId: '102',
+    seriesName: 'India Women tour of South Africa 2026',
+    matchDesc: '3rd T20I',
+    matchFormat: 'T20',
+    isLive: true,
+    team1: { name: 'India Women', shortName: 'INDW' },
+    team2: { name: 'South Africa Women', shortName: 'RSAW' },
+  };
+  const paarlVsMict = {
+    matchId: '103',
+    seriesName: 'SA20 2026-27',
+    matchDesc: '4th Match',
+    matchFormat: 'T20',
+    isLive: true,
+    team1: { name: 'Paarl Royals', shortName: 'PR' },
+    team2: { name: 'MI Cape Town', shortName: 'MICT' },
+  };
+  const cskVsRr = {
+    matchId: '104',
+    seriesName: 'Indian Premier League 2027',
+    matchDesc: '2nd Match',
+    matchFormat: 'T20',
+    isLive: false,
+    isUpcoming: true,
+    startDate: futureStart,
+    team1: { name: 'Chennai Super Kings', shortName: 'CSK' },
+    team2: { name: 'Rajasthan Royals', shortName: 'RR' },
+  };
+  const odi3 = {
+    matchId: '105',
+    seriesName: 'India tour of South Africa 2026',
+    matchDesc: '3rd ODI',
+    matchFormat: 'ODI',
+    isLive: false,
+    isUpcoming: true,
+    startDate: futureStart,
+    team1: { name: 'India', shortName: 'IND' },
+    team2: { name: 'South Africa', shortName: 'SA' },
+  };
+
+  const pool = [...scheduled, menIndiaVsSa, womenIndiaVsSa, paarlVsMict, cskVsRr, odi3];
+  assert.equal(matchCricbuzzByTitle('Central Stags vs Canterbury', pool)?.matchId, '175881');
+  assert.equal(matchCricbuzzByTitle('CEN vs CNTBRY', pool)?.matchId, '175881');
+  assert.equal(matchCricbuzzByTitle('India Women vs South Africa Women (3rd T20I)', [menIndiaVsSa]), null);
+  assert.equal(matchCricbuzzByTitle('India vs South Africa', [womenIndiaVsSa]), null);
+  assert.equal(matchCricbuzzByTitle('India vs South Africa 3rd ODI', [menIndiaVsSa, odi3])?.matchId, '105');
+  assert.equal(matchCricbuzzByTitle('India vs South Africa 1st Test', [menIndiaVsSa, odi3]), null);
+  assert.equal(matchCricbuzzByTitle('Punjab Kings vs Rajasthan Royals', [paarlVsMict, cskVsRr]), null);
+
+  const seriesGroups = buildSeriesGroups(pool);
+  assert.ok(seriesGroups.some((s) => s.seriesName === 'Super Smash 2026-27' && s.upcomingCount === 1));
+  assert.ok(seriesGroups.some((s) => s.seriesName === 'SA20 2026-27' && s.liveCount === 1));
 });
