@@ -12,6 +12,10 @@ const CRICBUZZ_SCHEDULE_ALL_URL = 'https://www.cricbuzz.com/cricket-schedule/upc
 const CRICBUZZ_SCHEDULE_LEAGUE_URL = 'https://www.cricbuzz.com/cricket-schedule/upcoming-series/league';
 const CRICBUZZ_SCHEDULE_INTL_URL = 'https://www.cricbuzz.com/cricket-schedule/upcoming-series/international';
 const CRICBUZZ_SCHEDULE_WOMEN_URL = 'https://www.cricbuzz.com/cricket-schedule/upcoming-series/women';
+const CRICBUZZ_SERIES_DIR_INTL_URL = 'https://www.cricbuzz.com/cricket-schedule/series/international';
+const CRICBUZZ_SERIES_DIR_LEAGUE_URL = 'https://www.cricbuzz.com/cricket-schedule/series/league';
+const CRICBUZZ_SERIES_DIR_DOMESTIC_URL = 'https://www.cricbuzz.com/cricket-schedule/series/domestic';
+const CRICBUZZ_SERIES_DIR_WOMEN_URL = 'https://www.cricbuzz.com/cricket-schedule/series/women';
 const CRICINFO_XML_URL = 'https://static.cricinfo.com/rss/livescores.xml';
 
 const CB_HEADERS = {
@@ -23,9 +27,12 @@ const CB_HEADERS = {
 const MATCHES_TTL_LIVE_MS = 20_000;
 const SCORECARD_TTL_LIVE_MS = 15_000;
 const SCORECARD_TTL_DONE_MS = 120_000;
+const SERIES_TTL_LIVE_MS = 45_000;
+const SERIES_TTL_IDLE_MS = 300_000;
 
 let _matchesCache = null; // { at, data }
 const _scorecardCache = new Map(); // matchId -> { at, ttl, data }
+const _seriesCache = new Map(); // seriesId -> { at, ttl, data }
 const _inFlight = new Map();
 
 function withSingleFlight(key, fn) {
@@ -271,9 +278,201 @@ export function normalizeCricbuzzScheduleBlob(blob) {
   return out;
 }
 
-export function buildSeriesGroups(allMatches = []) {
+function inferSeriesIsTournament(seriesName = '', category = '', matches = []) {
+  const s = `${seriesName} ${category}`.toLowerCase();
+  if (/\btour of\b/.test(s) && !/\btri[- ]?series\b|\bcup\b|\btournament\b/.test(s)) return false;
+  if (/league|domestic|trophy|cup|smash|premier|sa20|ilt20|bbl|wbbl|psl|cpl|bpl|hundred|shield|challenger|qualifier|tri[- ]?series|championship/i.test(s)) {
+    return true;
+  }
+  const distinctTeams = new Set();
+  for (const m of matches || []) {
+    if (m?.team1?.name) distinctTeams.add(m.team1.name.toLowerCase());
+    if (m?.team2?.name) distinctTeams.add(m.team2.name.toLowerCase());
+  }
+  return distinctTeams.size > 2;
+}
+
+function collectFeaturedSeriesTeams(matches = []) {
+  const seen = new Map();
+  for (const m of matches || []) {
+    for (const t of [m?.team1, m?.team2]) {
+      if (!t?.name && !t?.shortName) continue;
+      const key = String(t.shortName || t.name).toLowerCase();
+      if (!seen.has(key)) {
+        seen.set(key, {
+          id: t.id || '',
+          name: t.name || t.shortName,
+          shortName: t.shortName || t.name,
+          imageId: t.imageId || null,
+        });
+      }
+      if (seen.size >= 4) break;
+    }
+    if (seen.size >= 4) break;
+  }
+  return [...seen.values()];
+}
+
+export function normalizeCricbuzzSeriesDirectoryBlob(blob, category = 'Cricket') {
+  const arr = findJsonAtKey(blob, /"seriesScheduleData"\s*:\s*\[/);
+  if (!Array.isArray(arr)) return [];
+  const now = Date.now();
+  const minEnd = now - 48 * 3600_000;
+  const maxStart = now + 180 * 86_400_000;
+  const out = [];
+  for (const monthGrp of arr) {
+    for (const s of Array.isArray(monthGrp?.series) ? monthGrp.series : []) {
+      const id = s?.id ? String(s.id) : '';
+      const name = String(s?.name || '').trim();
+      const startDate = s?.startDt ? Number(s.startDt) : null;
+      const endDate = s?.endDt ? Number(s.endDt) : null;
+      if (!id || !name) continue;
+      if (endDate && endDate < minEnd) continue;
+      if (startDate && startDate > maxStart) continue;
+      out.push({
+        seriesId: id,
+        seriesName: name,
+        category: String(category || 'Cricket'),
+        startDate,
+        endDate,
+        isTournament: inferSeriesIsTournament(name, category, []),
+      });
+    }
+  }
+  return out;
+}
+
+export function normalizeCricbuzzSeriesMatchesBlob(blob, fallbackSeriesName = '') {
+  const arr = findJsonAtKey(blob, /"matchDetails"\s*:\s*\[/);
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const entry of arr) {
+    const mapObj = entry?.matchDetailsMap;
+    if (!mapObj || !Array.isArray(mapObj.match)) continue;
+    const scheduleDate = String(mapObj.key || '').trim();
+    for (const item of mapObj.match) {
+      const info = item?.matchInfo;
+      if (!info?.matchId) continue;
+      const mid = String(info.matchId);
+      if (seen.has(mid)) continue;
+      seen.add(mid);
+      const score = item?.matchScore || {};
+      const t1Inn = buildTeamInningsList(score.team1Score);
+      const t2Inn = buildTeamInningsList(score.team2Score);
+      const t1Text = t1Inn.map(formatInningsCompact).filter(Boolean).join(' & ');
+      const t2Text = t2Inn.map(formatInningsCompact).filter(Boolean).join(' & ');
+      const flags = classifyMatchState(info.state, info.status);
+      const t1Short = info.team1?.teamSName || info.team1?.teamName || '';
+      const t2Short = info.team2?.teamSName || info.team2?.teamName || '';
+      const scoreSummary = [
+        t1Text ? `${t1Short} ${t1Text}` : '',
+        t2Text ? `${t2Short} ${t2Text}` : '',
+      ].filter(Boolean).join(' · ');
+
+      out.push({
+        matchId: mid,
+        seriesId: info.seriesId ? String(info.seriesId) : '',
+        seriesName: String(info.seriesName || fallbackSeriesName || ''),
+        category: String(info.matchFormat || 'Cricket'),
+        matchDesc: String(info.matchDesc || ''),
+        matchFormat: String(info.matchFormat || ''),
+        state: String(info.state || ''),
+        status: String(info.status || scheduleDate || ''),
+        scheduleDate,
+        ...flags,
+        startDate: info.startDate ? Number(info.startDate) : null,
+        endDate: info.endDate ? Number(info.endDate) : null,
+        seriesStartDate: info.seriesStartDt ? Number(info.seriesStartDt) : null,
+        seriesEndDate: info.seriesEndDt ? Number(info.seriesEndDt) : null,
+        venue: {
+          ground: String(info.venueInfo?.ground || ''),
+          city: String(info.venueInfo?.city || ''),
+          country: String(info.venueInfo?.country || ''),
+        },
+        team1: {
+          id: info.team1?.teamId ? String(info.team1.teamId) : '',
+          name: String(info.team1?.teamName || t1Short),
+          shortName: String(t1Short),
+          imageId: info.team1?.imageId || null,
+          innings: t1Inn,
+          scoreText: t1Text,
+        },
+        team2: {
+          id: info.team2?.teamId ? String(info.team2.teamId) : '',
+          name: String(info.team2?.teamName || t2Short),
+          shortName: String(t2Short),
+          imageId: info.team2?.imageId || null,
+          innings: t2Inn,
+          scoreText: t2Text,
+        },
+        scoreSummary,
+        cricbuzzUrl: `https://www.cricbuzz.com/live-cricket-scorecard/${mid}/match`,
+      });
+    }
+  }
+  return out;
+}
+
+export function normalizeCricbuzzPointsTableBlob(blob) {
+  const arr = findJsonAtKey(blob, /"pointsTable"\s*:\s*\[/);
+  if (!Array.isArray(arr) || !arr.length) return [];
+  return arr
+    .map((grp) => {
+      const rowsRaw = Array.isArray(grp?.pointsTableInfo) ? grp.pointsTableInfo : [];
+      const rows = rowsRaw.map((r, idx) => ({
+        rank: idx + 1,
+        teamId: r?.teamId ? String(r.teamId) : '',
+        teamName: String(r?.teamName || r?.teamFullName || ''),
+        teamFullName: String(r?.teamFullName || r?.teamName || ''),
+        teamImageId: r?.teamImageId || null,
+        played: Number(r?.matchesPlayed ?? 0),
+        won: Number(r?.matchesWon ?? 0),
+        lost: Number(r?.matchesLost ?? 0),
+        tied: Number(r?.matchesTied ?? 0),
+        noRes: Number(r?.noRes ?? 0),
+        drawn: Number(r?.matchesDrawn ?? 0),
+        points: Number(r?.points ?? 0),
+        nrr: String(r?.nrr ?? '0.000'),
+        form: Array.isArray(r?.form) ? r.form.slice(-5) : [],
+        recentMatches: (Array.isArray(r?.teamMatches) ? r.teamMatches : []).slice(-5).map((tm) => ({
+          matchId: tm?.matchId ? String(tm.matchId) : '',
+          matchName: String(tm?.matchName || ''),
+          opponent: String(tm?.opponentSName || tm?.opponent || ''),
+          opponentImageId: tm?.opponentImageId || null,
+          result: String(tm?.result || ''),
+          won: tm?.winner != null && String(tm.winner) === String(r?.teamId),
+        })),
+      }));
+      return {
+        groupName: String(grp?.groupName || 'Standings'),
+        qualifierCount: Number(grp?.no_of_qual || 0) || 0,
+        rows,
+      };
+    })
+    .filter((g) => g.rows.length > 0);
+}
+
+export function buildSeriesGroups(allMatches = [], directorySeries = []) {
   const map = new Map();
   const recentCutoff = Date.now() - 48 * 3600_000;
+  for (const dir of directorySeries || []) {
+    if (!dir?.seriesName) continue;
+    const key = dir.seriesId ? `id:${dir.seriesId}` : `name:${dir.seriesName.toLowerCase()}`;
+    if (!map.has(key)) {
+      map.set(key, {
+        seriesId: dir.seriesId || '',
+        seriesName: dir.seriesName,
+        category: dir.category || 'Cricket',
+        startDate: dir.startDate || null,
+        endDate: dir.endDate || null,
+        liveCount: 0,
+        upcomingCount: 0,
+        recentCount: 0,
+        matches: [],
+      });
+    }
+  }
   for (const m of allMatches) {
     if (!m?.seriesName) continue;
     const key = m.seriesId ? `id:${m.seriesId}` : `name:${m.seriesName.toLowerCase()}`;
@@ -282,6 +481,8 @@ export function buildSeriesGroups(allMatches = []) {
         seriesId: m.seriesId || '',
         seriesName: m.seriesName,
         category: m.category || 'Cricket',
+        startDate: m.startDate || null,
+        endDate: m.endDate || null,
         liveCount: 0,
         upcomingCount: 0,
         recentCount: 0,
@@ -293,9 +494,12 @@ export function buildSeriesGroups(allMatches = []) {
     if (m.isLive) entry.liveCount += 1;
     else if (m.isFinished) entry.recentCount += 1;
     else entry.upcomingCount += 1;
+    if (m.startDate && (!entry.startDate || m.startDate < entry.startDate)) entry.startDate = m.startDate;
+    if (m.endDate && (!entry.endDate || m.endDate > entry.endDate)) entry.endDate = m.endDate;
     entry.matches.push(m);
   }
 
+  const now = Date.now();
   return [...map.values()]
     .map((grp) => {
       grp.matches.sort((a, b) => {
@@ -303,18 +507,29 @@ export function buildSeriesGroups(allMatches = []) {
         if (a.isUpcoming !== b.isUpcoming) return a.isUpcoming ? -1 : 1;
         return (a.startDate || a.endDate || 0) - (b.startDate || b.endDate || 0);
       });
-      const latestTs = grp.matches.reduce((mx, x) => Math.max(mx, x.endDate || x.startDate || 0), 0);
-      return { ...grp, _latestTs: latestTs };
+      const latestMatchTs = grp.matches.reduce((mx, x) => Math.max(mx, x.endDate || x.startDate || 0), 0);
+      const isActiveWindow = (grp.startDate && grp.endDate && grp.startDate <= now + 30 * 86_400_000 && grp.endDate >= recentCutoff)
+        || (grp.startDate && grp.startDate >= now && grp.startDate <= now + 90 * 86_400_000);
+      return {
+        ...grp,
+        featuredTeams: collectFeaturedSeriesTeams(grp.matches),
+        isTournament: inferSeriesIsTournament(grp.seriesName, grp.category, grp.matches),
+        _latestTs: Math.max(latestMatchTs, grp.endDate || grp.startDate || 0),
+        _keepDir: isActiveWindow,
+      };
     })
-    .filter((grp) => grp.liveCount > 0 || grp.upcomingCount > 0 || grp._latestTs >= recentCutoff)
+    .filter((grp) => grp.liveCount > 0 || grp.upcomingCount > 0 || (grp.matches.length > 0 && grp._latestTs >= recentCutoff) || grp._keepDir)
     .sort((a, b) => {
       if ((b.liveCount > 0) !== (a.liveCount > 0)) return b.liveCount > 0 ? 1 : -1;
+      const aHasMatches = a.matches.length > 0 ? 1 : 0;
+      const bHasMatches = b.matches.length > 0 ? 1 : 0;
+      if (bHasMatches !== aHasMatches) return bHasMatches - aHasMatches;
       if ((b.upcomingCount > 0) !== (a.upcomingCount > 0)) return b.upcomingCount > 0 ? 1 : -1;
-      const aNext = a.matches.find((m) => m.isUpcoming)?.startDate || a._latestTs || Number.MAX_SAFE_INTEGER;
-      const bNext = b.matches.find((m) => m.isUpcoming)?.startDate || b._latestTs || Number.MAX_SAFE_INTEGER;
+      const aNext = a.matches.find((m) => m.isUpcoming)?.startDate || a.startDate || a._latestTs || Number.MAX_SAFE_INTEGER;
+      const bNext = b.matches.find((m) => m.isUpcoming)?.startDate || b.startDate || b._latestTs || Number.MAX_SAFE_INTEGER;
       return aNext - bNext;
     })
-    .map(({ _latestTs, ...rest }) => rest);
+    .map(({ _latestTs, _keepDir, ...rest }) => rest);
 }
 
 const TEAM_ALIASES = {
@@ -569,6 +784,10 @@ export async function fetchCricbuzzMatches({ force = false } = {}) {
       schedIntlHtml,
       schedWomenHtml,
       schedAllHtml,
+      dirIntlHtml,
+      dirLeagueHtml,
+      dirDomesticHtml,
+      dirWomenHtml,
       xmlText,
     ] = await Promise.allSettled([
       fetchText(CRICBUZZ_LIVE_URL),
@@ -578,6 +797,10 @@ export async function fetchCricbuzzMatches({ force = false } = {}) {
       fetchText(CRICBUZZ_SCHEDULE_INTL_URL),
       fetchText(CRICBUZZ_SCHEDULE_WOMEN_URL),
       fetchText(CRICBUZZ_SCHEDULE_ALL_URL),
+      fetchText(CRICBUZZ_SERIES_DIR_INTL_URL),
+      fetchText(CRICBUZZ_SERIES_DIR_LEAGUE_URL),
+      fetchText(CRICBUZZ_SERIES_DIR_DOMESTIC_URL),
+      fetchText(CRICBUZZ_SERIES_DIR_WOMEN_URL),
       fetchText(CRICINFO_XML_URL, 6000),
     ]);
 
@@ -592,6 +815,12 @@ export async function fetchCricbuzzMatches({ force = false } = {}) {
       : [];
     const scheduleItems = [schedAllHtml, schedLeagueHtml, schedIntlHtml, schedWomenHtml]
       .flatMap((res) => (res.status === 'fulfilled' ? normalizeCricbuzzScheduleBlob(extractNextFBlob(res.value)) : []));
+    const directorySeries = [
+      [dirIntlHtml, 'International'],
+      [dirLeagueHtml, 'League'],
+      [dirDomesticHtml, 'Domestic'],
+      [dirWomenHtml, 'Women'],
+    ].flatMap(([res, cat]) => (res.status === 'fulfilled' ? normalizeCricbuzzSeriesDirectoryBlob(extractNextFBlob(res.value), cat) : []));
     const xmlItems = xmlText.status === 'fulfilled'
       ? parseCricinfoRssXml(xmlText.value)
       : [];
@@ -628,7 +857,7 @@ export async function fetchCricbuzzMatches({ force = false } = {}) {
     const upcoming = all
       .filter((m) => m.isUpcoming && !m.isLive && !m.isFinished)
       .sort((a, b) => (a.startDate || a.endDate || 0) - (b.startDate || b.endDate || 0));
-    const series = buildSeriesGroups(all);
+    const series = buildSeriesGroups(all, directorySeries);
 
     const payload = {
       ok: true,
@@ -893,6 +1122,96 @@ router.get('/xml-live', async (_req, res) => {
     res.json({ ok: true, count: items.length, items });
   } catch (err) {
     res.status(502).json({ ok: false, count: 0, items: [], error: err.message });
+  }
+});
+
+export async function fetchCricbuzzSeriesDetails(seriesId, { force = false } = {}) {
+  const id = String(seriesId || '').trim();
+  if (!/^\d{3,10}$/.test(id)) return null;
+  const cached = _seriesCache.get(id);
+  if (!force && cached && Date.now() - cached.at < cached.ttl) return cached.data;
+
+  return withSingleFlight(`cricbuzz:series:${id}`, async () => {
+    const again = _seriesCache.get(id);
+    if (!force && again && Date.now() - again.at < again.ttl) return again.data;
+
+    const [matchesRes, ptRes] = await Promise.allSettled([
+      fetchText(`https://www.cricbuzz.com/cricket-series/${id}/series/matches`, 10_000),
+      fetchText(`https://www.cricbuzz.com/cricket-series/${id}/series/points-table`, 10_000),
+    ]);
+
+    const matchesBlob = matchesRes.status === 'fulfilled' ? extractNextFBlob(matchesRes.value) : '';
+    const ptBlob = ptRes.status === 'fulfilled' ? extractNextFBlob(ptRes.value) : '';
+
+    const rawMatches = normalizeCricbuzzSeriesMatchesBlob(matchesBlob);
+    const pointsTable = normalizeCricbuzzPointsTableBlob(ptBlob);
+
+    // Enrich with freshest live scores if matches fetch is already cached/available
+    const liveSummary = _matchesCache?.data || null;
+    const liveById = new Map([
+      ...(liveSummary?.live || []),
+      ...(liveSummary?.recent || []),
+    ].map((x) => [x.matchId, x]));
+
+    const mergedMatches = rawMatches.map((m) => {
+      const fresh = liveById.get(m.matchId);
+      if (!fresh) return m;
+      return {
+        ...m,
+        ...fresh,
+        scheduleDate: m.scheduleDate || fresh.scheduleDate || '',
+      };
+    });
+
+    const live = mergedMatches.filter((m) => m.isLive);
+    const upcoming = mergedMatches
+      .filter((m) => m.isUpcoming && !m.isLive && !m.isFinished)
+      .sort((a, b) => (a.startDate || a.endDate || 0) - (b.startDate || b.endDate || 0));
+    const recent = mergedMatches
+      .filter((m) => m.isFinished && !m.isLive)
+      .sort((a, b) => (b.endDate || b.startDate || 0) - (a.endDate || a.startDate || 0));
+
+    const first = mergedMatches[0] || {};
+    const seriesName = first.seriesName || '';
+    const data = {
+      ok: true,
+      available: mergedMatches.length > 0 || pointsTable.length > 0,
+      seriesId: id,
+      seriesName,
+      updatedAt: Date.now(),
+      startDate: first.seriesStartDate || first.startDate || null,
+      endDate: first.seriesEndDate || first.endDate || null,
+      isTournament: pointsTable.length > 0 || inferSeriesIsTournament(seriesName, '', mergedMatches),
+      featuredTeams: collectFeaturedSeriesTeams(mergedMatches),
+      live,
+      upcoming,
+      recent,
+      matches: [...live, ...upcoming, ...recent],
+      pointsTable,
+    };
+
+    const ttl = live.length > 0 ? SERIES_TTL_LIVE_MS : SERIES_TTL_IDLE_MS;
+    if (data.available || !cached) {
+      _seriesCache.set(id, { at: Date.now(), ttl, data });
+      if (_seriesCache.size > 100) {
+        const oldest = _seriesCache.keys().next().value;
+        if (oldest) _seriesCache.delete(oldest);
+      }
+      return data;
+    }
+    return cached.data;
+  });
+}
+
+router.get('/series/:seriesId', async (req, res) => {
+  try {
+    const data = await fetchCricbuzzSeriesDetails(req.params.seriesId, { force: req.query.refresh === '1' });
+    if (!data) return res.status(400).json({ ok: false, available: false, error: 'Invalid seriesId' });
+    res.set('Cache-Control', data.live?.length > 0 ? 'public, max-age=30' : 'public, max-age=180');
+    res.json(data);
+  } catch (err) {
+    console.warn('[cricbuzz] /series error:', err.message);
+    res.status(502).json({ ok: false, available: false, error: err.message });
   }
 });
 

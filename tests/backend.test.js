@@ -46,6 +46,9 @@ import {
   extractBalancedJson,
   normalizeCricbuzzMatchesBlob,
   normalizeCricbuzzScheduleBlob,
+  normalizeCricbuzzSeriesDirectoryBlob,
+  normalizeCricbuzzSeriesMatchesBlob,
+  normalizeCricbuzzPointsTableBlob,
   buildSeriesGroups,
   normalizeCricbuzzScorecard,
   parseCricinfoRssXml,
@@ -812,4 +815,84 @@ test('mbHighlightsRoutes normalizes and deduplicates MovieBox cricket highlights
   assert.equal(list.length, 1);
   assert.equal(list[0].subjectId, '9185464841794998800');
   assert.equal(list[0].duration, 185);
+});
+
+test('cricbuzzRoutes parses series directory, full matchDetails, pointsTable, and tournament metadata', () => {
+  const now = Date.now();
+  const dirBlob = JSON.stringify({
+    seriesScheduleData: [{
+      date: 'JANUARY 2027',
+      series: [
+        { id: 12731, name: 'Big Bash League 2026-27', startDt: String(now - 5 * 86_400_000), endDt: String(now + 20 * 86_400_000) },
+        { id: 11924, name: 'Zimbabwe tour of India, 2027', startDt: String(now + 2 * 86_400_000), endDt: String(now + 10 * 86_400_000) },
+      ],
+    }],
+  });
+  const dir = normalizeCricbuzzSeriesDirectoryBlob(dirBlob, 'League');
+  assert.equal(dir.length, 2);
+  assert.equal(dir[0].isTournament, true);
+  assert.equal(dir[1].isTournament, false);
+
+  const serMatchesBlob = JSON.stringify({
+    matchDetails: [{
+      matchDetailsMap: {
+        key: 'Sat, 12 Dec 2026',
+        match: [{
+          matchInfo: {
+            matchId: 167427,
+            seriesId: 12731,
+            seriesName: 'Big Bash League 2026-27',
+            matchDesc: '1st Match',
+            matchFormat: 'T20',
+            startDate: String(now - 3600_000),
+            endDate: String(now + 3600_000),
+            state: 'Complete',
+            status: 'Perth Scorchers won by 4 wkts',
+            team1: { teamId: 195, teamName: 'Melbourne Renegades', teamSName: 'MLR', imageId: 824985 },
+            team2: { teamId: 197, teamName: 'Perth Scorchers', teamSName: 'PRS', imageId: 824983 },
+            venueInfo: { ground: 'Marvel Stadium', city: 'Melbourne' },
+          },
+          matchScore: {
+            team1Score: { inngs1: { inningsId: 1, runs: 160, wickets: 7, overs: 20 } },
+            team2Score: { inngs1: { inningsId: 2, runs: 164, wickets: 6, overs: 19.2 } },
+          },
+        }],
+      },
+    }],
+  });
+  const serMatches = normalizeCricbuzzSeriesMatchesBlob(serMatchesBlob);
+  assert.equal(serMatches.length, 1);
+  assert.equal(serMatches[0].isFinished, true);
+  assert.equal(serMatches[0].scoreSummary, 'MLR 160/7 (20) · PRS 164/6 (19.2)');
+
+  const ptBlob = JSON.stringify({
+    pointsTable: [{
+      groupName: 'Teams',
+      no_of_qual: 4,
+      pointsTableInfo: [{
+        teamFullName: 'Brisbane Heat',
+        teamName: 'BRH',
+        teamId: 193,
+        matchesPlayed: 6,
+        matchesWon: 4,
+        matchesLost: 2,
+        matchesTied: 0,
+        noRes: 0,
+        matchesDrawn: 0,
+        nrr: '-0.258',
+        points: 8,
+        teamMatches: [{ winner: 193, matchId: 167447, matchName: '4th Match', opponentSName: 'HBH', result: 'Won by 5 wkts' }],
+      }],
+    }],
+  });
+  const pt = normalizeCricbuzzPointsTableBlob(ptBlob);
+  assert.equal(pt.length, 1);
+  assert.equal(pt[0].rows[0].teamName, 'BRH');
+  assert.equal(pt[0].rows[0].points, 8);
+  assert.equal(pt[0].rows[0].recentMatches[0].won, true);
+
+  const grouped = buildSeriesGroups(serMatches, dir);
+  assert.equal(grouped.length, 2);
+  assert.equal(grouped[0].isTournament, true);
+  assert.equal(grouped[1].seriesName, 'Zimbabwe tour of India, 2027');
 });
