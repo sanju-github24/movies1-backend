@@ -77,6 +77,7 @@ import hotstarSportsRouter from './routes/hotstarSportsRoutes.js';
 import continueWatchingRouter from './routes/continueWatchingRoutes.js';
 import siteSettingsRouter from './routes/siteSettingsRoutes.js';
 import cricbuzzRouter from './routes/cricbuzzRoutes.js';
+import footballRouter from './routes/footballRoutes.js';
 import { validateGoogleEnv } from './utils/googleOAuth.js';
 
 import { generateSignedUrl } from "./utils/signUrl.js";
@@ -977,6 +978,7 @@ app.use('/api/continue-watching', continueWatchingRouter); // cross-device Conti
 app.use('/api/site-settings', siteSettingsRouter); // admin-controlled site visibility toggles (e.g. Stories rail)
 app.use('/api/hotstar-sports', hotstarSportsRouter); // Live Hotstar sports cover & mobile posters
 app.use('/api/cricbuzz', cricbuzzRouter);           // Cricbuzz live/recent scores + scorecards + XML feed
+app.use('/api/football', footballRouter);           // ESPN Football live & full-time scores + scorecards
 
 async function fetchBCCI(url) {
   const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });

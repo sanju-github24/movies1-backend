@@ -51,6 +51,12 @@ import {
   parseCricinfoRssXml,
   matchCricbuzzByTitle,
 } from '../routes/cricbuzzRoutes.js';
+import {
+  normalizeEspnEvent,
+  normalizeEspnScorepanel,
+  normalizeEspnSummary,
+  matchFootballByTitle,
+} from '../routes/footballRoutes.js';
 
 test('formatRuntime formats minutes concisely', () => {
   assert.equal(formatRuntime(119), '1h 59m');
@@ -694,4 +700,94 @@ test('cricbuzzRoutes parses upcoming series schedule blobs, groups active series
   const seriesGroups = buildSeriesGroups(pool);
   assert.ok(seriesGroups.some((s) => s.seriesName === 'Super Smash 2026-27' && s.upcomingCount === 1));
   assert.ok(seriesGroups.some((s) => s.seriesName === 'SA20 2026-27' && s.liveCount === 1));
+});
+
+test('footballRoutes normalizes ESPN events, full-time scorecards, lineups, stats, and strict title matching', () => {
+  const sampleEv = {
+    id: '401879660',
+    name: 'Wolverhampton Wanderers at Millwall',
+    shortName: 'WOL @ MIL',
+    date: '2027-01-01T12:30Z',
+    status: { displayClock: 'FT', period: 2, type: { state: 'post', completed: true, detail: 'FT', shortDetail: 'FT', description: 'Full Time' } },
+    competitions: [{
+      venue: { fullName: 'The Den', address: { city: 'London', country: 'England' } },
+      competitors: [
+        { id: '391', homeAway: 'home', score: '2', winner: true, form: 'WLWDW', team: { id: '391', displayName: 'Millwall', abbreviation: 'MIL' } },
+        { id: '380', homeAway: 'away', score: '0', winner: false, form: 'LLDLL', team: { id: '380', displayName: 'Wolverhampton Wanderers', abbreviation: 'WOL' } },
+      ],
+      details: [
+        { scoringPlay: true, clock: { displayValue: "15'" }, team: { id: '391' }, participants: [{ athlete: { displayName: 'Mathis Servais' } }] },
+        { scoringPlay: true, penaltyKick: true, clock: { displayValue: "23'" }, team: { id: '391' }, participants: [{ athlete: { displayName: 'Mathis Servais' } }] },
+      ],
+    }],
+  };
+
+  const panel = normalizeEspnScorepanel({
+    scores: [{ leagues: [{ id: '24', name: 'English League Championship', slug: 'eng.2' }], events: [sampleEv] }],
+  });
+  assert.equal(panel.length, 1);
+  assert.equal(panel[0].isFinished, true);
+  assert.equal(panel[0].scoreSummary, 'MIL 2 - 0 WOL');
+  assert.equal(panel[0].goals[1].label, "Mathis Servais 23' (P)");
+  assert.equal(matchFootballByTitle('Millwall vs Wolves', panel)?.gameId, '401879660');
+  assert.equal(matchFootballByTitle('Millwall Women vs Wolves Women', panel), null);
+
+  const summary = normalizeEspnSummary({
+    header: {
+      league: { name: 'English League Championship', slug: 'eng.2' },
+      competitions: [sampleEv.competitions[0]],
+    },
+    boxscore: {
+      teams: [
+        {
+          team: { id: '391' },
+          statistics: [
+            { name: 'possessionPct', displayValue: '35.9', value: 35.9 },
+            { name: 'passPct', displayValue: '0.6', value: 0.6 },
+            { name: 'totalShots', displayValue: '10', value: 10 },
+          ],
+        },
+        {
+          team: { id: '380' },
+          statistics: [
+            { name: 'possessionPct', displayValue: '64.1', value: 64.1 },
+            { name: 'passPct', displayValue: '0.82', value: 0.82 },
+            { name: 'totalShots', displayValue: '12', value: 12 },
+          ],
+        },
+      ],
+    },
+    keyEvents: [{
+      id: 'k1',
+      type: { type: 'goal', text: 'Goal' },
+      scoringPlay: true,
+      clock: { value: 842, displayValue: "15'" },
+      period: { number: 1 },
+      team: { id: '391' },
+      shortText: 'Mathis Servais Goal',
+      participants: [{ athlete: { displayName: 'Mathis Servais' } }],
+    }],
+    rosters: [
+      {
+        homeAway: 'home',
+        formation: '4-2-3-1',
+        team: { id: '391', displayName: 'Millwall' },
+        roster: [{ starter: true, jersey: '8', position: { abbreviation: 'AM' }, athlete: { id: '1', displayName: 'Mathis Servais' }, stats: [{ name: 'totalGoals', value: 2 }] }],
+      },
+      {
+        homeAway: 'away',
+        formation: '3-4-2-1',
+        team: { id: '380', displayName: 'Wolverhampton Wanderers' },
+        roster: [{ starter: false, subbedIn: true, jersey: '9', position: { abbreviation: 'F' }, athlete: { id: '2', displayName: 'Jorgen Strand Larsen' }, stats: [] }],
+      },
+    ],
+  }, '401879660');
+
+  assert.equal(summary?.ok, true);
+  assert.equal(summary?.stats.find((s) => s.key === 'possessionPct')?.home, '35.9%');
+  assert.equal(summary?.stats.find((s) => s.key === 'passPct')?.home, '60%');
+  assert.equal(summary?.lineups.home?.formation, '4-2-3-1');
+  assert.equal(summary?.lineups.home?.starters[0].goals, 2);
+  assert.equal(summary?.lineups.away?.subs[0].subbedIn, true);
+  assert.equal(summary?.timeline[0].kind, 'goal');
 });
