@@ -7,6 +7,7 @@ const router = express.Router();
 
 const CRICBUZZ_LIVE_URL = 'https://www.cricbuzz.com/cricket-match/live-scores';
 const CRICBUZZ_RECENT_URL = 'https://www.cricbuzz.com/cricket-match/live-scores/recent-matches';
+const CRICBUZZ_UPCOMING_URL = 'https://www.cricbuzz.com/cricket-match/live-scores/upcoming-matches';
 const CRICINFO_XML_URL = 'https://static.cricinfo.com/rss/livescores.xml';
 
 const CB_HEADERS = {
@@ -250,6 +251,13 @@ function teamMatchesText(team, sideStr) {
 export function matchCricbuzzByTitle(title, matches = []) {
   const raw = String(title || '').trim();
   if (!raw || !Array.isArray(matches) || !matches.length) return null;
+  const now = Date.now();
+  const proximity = (m) => {
+    if (m.isLive) return -1;
+    const ts = Number(m.endDate || m.startDate || 0);
+    if (ts > 0) return Math.abs(ts - now);
+    return m.isFinished ? 1e12 : 2e12;
+  };
   const parts = raw.split(/\s+(?:vs\.?|v)\s+/i);
   if (parts.length >= 2) {
     const a = parts[0].replace(/^.*?:\s*/, '').trim();
@@ -259,15 +267,16 @@ export function matchCricbuzzByTitle(title, matches = []) {
         (teamMatchesText(m.team1, a) && teamMatchesText(m.team2, b))
         || (teamMatchesText(m.team1, b) && teamMatchesText(m.team2, a))
       ))
-      .sort((x, y) => Number(y.isLive) - Number(x.isLive) || Number(y.isFinished) - Number(x.isFinished));
+      .sort((x, y) => proximity(x) - proximity(y));
     if (ranked[0]) return ranked[0];
   }
   const low = normSideText(raw);
-  return matches.find((m) => {
+  const direct = matches.filter((m) => {
     const n1 = normSideText(m.team1?.name);
     const n2 = normSideText(m.team2?.name);
     return n1.length >= 4 && n2.length >= 4 && low.includes(n1) && low.includes(n2);
-  }) || null;
+  }).sort((x, y) => proximity(x) - proximity(y));
+  return direct[0] || null;
 }
 
 async function fetchText(url, timeoutMs = 9000) {
@@ -291,9 +300,10 @@ export async function fetchCricbuzzMatches({ force = false } = {}) {
       return _matchesCache.data;
     }
 
-    const [liveHtml, recentHtml, xmlText] = await Promise.allSettled([
+    const [liveHtml, recentHtml, upcomingHtml, xmlText] = await Promise.allSettled([
       fetchText(CRICBUZZ_LIVE_URL),
       fetchText(CRICBUZZ_RECENT_URL),
+      fetchText(CRICBUZZ_UPCOMING_URL),
       fetchText(CRICINFO_XML_URL, 6000),
     ]);
 
@@ -303,11 +313,15 @@ export async function fetchCricbuzzMatches({ force = false } = {}) {
     const recentItems = recentHtml.status === 'fulfilled'
       ? normalizeCricbuzzMatchesBlob(extractNextFBlob(recentHtml.value))
       : [];
+    const upcomingItems = upcomingHtml.status === 'fulfilled'
+      ? normalizeCricbuzzMatchesBlob(extractNextFBlob(upcomingHtml.value))
+      : [];
     const xmlItems = xmlText.status === 'fulfilled'
       ? parseCricinfoRssXml(xmlText.value)
       : [];
 
     const byId = new Map();
+    for (const m of upcomingItems) byId.set(m.matchId, m);
     for (const m of recentItems) byId.set(m.matchId, m);
     for (const m of liveItems) byId.set(m.matchId, m); // live view takes freshest precedence
 
@@ -497,7 +511,7 @@ export function normalizeCricbuzzScorecard(scoreBlob, miniBlob, matchId) {
       recentOvsStats: String(miniscore.recentOvsStats || ''),
       lastWicket: String(miniscore.lastWicket || ''),
       partnership: miniscore.partnerShip || null,
-      striker: miniscore.batsmanStriker ? {
+      striker: miniscore.batsmanStriker?.name ? {
         id: String(miniscore.batsmanStriker.id || ''),
         name: String(miniscore.batsmanStriker.name || ''),
         runs: Number(miniscore.batsmanStriker.runs || 0),
@@ -506,7 +520,7 @@ export function normalizeCricbuzzScorecard(scoreBlob, miniBlob, matchId) {
         sixes: Number(miniscore.batsmanStriker.sixes || 0),
         sr: String(miniscore.batsmanStriker.strikeRate || '0.0'),
       } : null,
-      nonStriker: miniscore.batsmanNonStriker ? {
+      nonStriker: miniscore.batsmanNonStriker?.name ? {
         id: String(miniscore.batsmanNonStriker.id || ''),
         name: String(miniscore.batsmanNonStriker.name || ''),
         runs: Number(miniscore.batsmanNonStriker.runs || 0),
@@ -515,7 +529,7 @@ export function normalizeCricbuzzScorecard(scoreBlob, miniBlob, matchId) {
         sixes: Number(miniscore.batsmanNonStriker.sixes || 0),
         sr: String(miniscore.batsmanNonStriker.strikeRate || '0.0'),
       } : null,
-      bowler: miniscore.bowlerStriker ? {
+      bowler: miniscore.bowlerStriker?.name ? {
         id: String(miniscore.bowlerStriker.id || ''),
         name: String(miniscore.bowlerStriker.name || ''),
         overs: miniscore.bowlerStriker.overs ?? 0,
