@@ -60,6 +60,12 @@ import {
   normalizeEspnSummary,
   matchFootballByTitle,
 } from '../routes/footballRoutes.js';
+import {
+  normalizeNbaScoreboard,
+  normalizeNbaSummary,
+  normalizeNbaStandings,
+  matchNbaByTitle,
+} from '../routes/nbaRoutes.js';
 import { normalizeMovieboxHighlightList } from '../routes/mbHighlightsRoutes.js';
 
 test('formatRuntime formats minutes concisely', () => {
@@ -895,4 +901,77 @@ test('cricbuzzRoutes parses series directory, full matchDetails, pointsTable, an
   assert.equal(grouped.length, 2);
   assert.equal(grouped[0].isTournament, true);
   assert.equal(grouped[1].seriesName, 'Zimbabwe tour of India, 2027');
+});
+
+test('nbaRoutes normalizes ESPN scoreboard, boxscore players, standings, and matches JSON team titles strictly', () => {
+  const sampleNbaEv = {
+    id: '401910236',
+    name: 'Orlando Magic at Detroit Pistons',
+    shortName: 'ORL @ DET',
+    date: '2027-01-02T00:30Z',
+    status: { displayClock: '04:12', period: 3, type: { state: 'in', completed: false, detail: '3rd Qtr 4:12', shortDetail: 'Q3 4:12', description: 'In Progress' } },
+    competitions: [{
+      venue: { fullName: 'Little Caesars Arena', address: { city: 'Detroit', state: 'MI' } },
+      competitors: [
+        { id: '8', homeAway: 'home', score: '82', winner: false, records: [{ summary: '20-13' }], linescores: [{ displayValue: '28' }, { displayValue: '27' }, { displayValue: '27' }], team: { id: '8', displayName: 'Detroit Pistons', shortDisplayName: 'Pistons', abbreviation: 'DET' } },
+        { id: '19', homeAway: 'away', score: '79', winner: false, records: [{ summary: '18-15' }], linescores: [{ displayValue: '24' }, { displayValue: '30' }, { displayValue: '25' }], team: { id: '19', displayName: 'Orlando Magic', shortDisplayName: 'Magic', abbreviation: 'ORL' } },
+      ],
+    }],
+  };
+
+  const games = normalizeNbaScoreboard({ events: [sampleNbaEv] });
+  assert.equal(games.length, 1);
+  assert.equal(games[0].isLive, true);
+  assert.equal(games[0].scoreSummary, 'ORL 79 - 82 DET');
+  assert.equal(games[0].home.linescores.length, 3);
+  assert.equal(matchNbaByTitle('Pistons vs Magic', games)?.gameId, '401910236');
+  assert.equal(matchNbaByTitle('DET vs ORL', games)?.gameId, '401910236');
+  assert.equal(matchNbaByTitle('Pistons vs Celtics', games), null);
+
+  const summary = normalizeNbaSummary({
+    header: { id: '401910236', competitions: [{ ...sampleNbaEv.competitions[0], status: sampleNbaEv.status }] },
+    boxscore: {
+      teams: [
+        { team: { id: '8' }, statistics: [{ name: 'fieldGoalPct', displayValue: '49', value: 49 }, { name: 'assists', displayValue: '22', value: 22 }] },
+        { team: { id: '19' }, statistics: [{ name: 'fieldGoalPct', displayValue: '45', value: 45 }, { name: 'assists', displayValue: '19', value: 19 }] },
+      ],
+      players: [
+        {
+          team: { id: '19', displayName: 'Orlando Magic', abbreviation: 'ORL' },
+          statistics: [{
+            keys: ['minutes', 'points', 'rebounds', 'assists', 'plusMinus'],
+            labels: ['MIN', 'PTS', 'REB', 'AST', '+/-'],
+            athletes: [{ starter: true, athlete: { id: 'p1', displayName: 'Paolo Banchero', jersey: '5', position: { abbreviation: 'PF' } }, stats: ['26', '24', '7', '5', '+4'] }],
+          }],
+        },
+        {
+          team: { id: '8', displayName: 'Detroit Pistons', abbreviation: 'DET' },
+          statistics: [{
+            keys: ['minutes', 'points', 'rebounds', 'assists', 'plusMinus'],
+            labels: ['MIN', 'PTS', 'REB', 'AST', '+/-'],
+            athletes: [{ starter: true, athlete: { id: 'p2', displayName: 'Cade Cunningham', jersey: '2', position: { abbreviation: 'PG' } }, stats: ['27', '26', '6', '8', '+3'] }],
+          }],
+        },
+      ],
+    },
+    standings: {
+      groups: [{
+        header: 'Eastern Conference',
+        standings: {
+          entries: [{
+            team: { id: '8', displayName: 'Detroit Pistons', abbreviation: 'DET' },
+            stats: [{ name: 'wins', displayValue: '20' }, { name: 'losses', displayValue: '13' }, { name: 'winPercent', displayValue: '.606' }, { name: 'streak', displayValue: 'W3' }],
+          }],
+        },
+      }],
+    },
+  }, '401910236');
+
+  assert.equal(summary?.ok, true);
+  assert.equal(summary?.scoreSummary, 'ORL 79 - 82 DET');
+  assert.equal(summary?.stats.find((s) => s.key === 'fieldGoalPct')?.home, '49%');
+  assert.equal(summary?.players.home?.starters[0].name, 'Cade Cunningham');
+  assert.equal(summary?.players.away?.starters[0].points, 24);
+  assert.equal(summary?.standings[0].rows[0].abbreviation, 'DET');
+  assert.equal(normalizeNbaStandings({ groups: [] }).length, 0);
 });

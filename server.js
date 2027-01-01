@@ -78,6 +78,7 @@ import continueWatchingRouter from './routes/continueWatchingRoutes.js';
 import siteSettingsRouter from './routes/siteSettingsRoutes.js';
 import cricbuzzRouter from './routes/cricbuzzRoutes.js';
 import footballRouter from './routes/footballRoutes.js';
+import nbaRouter from './routes/nbaRoutes.js';
 import mbHighlightsRouter from './routes/mbHighlightsRoutes.js';
 import { validateGoogleEnv } from './utils/googleOAuth.js';
 
@@ -980,6 +981,7 @@ app.use('/api/site-settings', siteSettingsRouter); // admin-controlled site visi
 app.use('/api/hotstar-sports', hotstarSportsRouter); // Live Hotstar sports cover & mobile posters
 app.use('/api/cricbuzz', cricbuzzRouter);           // Cricbuzz live/recent scores + scorecards + XML feed
 app.use('/api/football', footballRouter);           // ESPN Football live & full-time scores + scorecards
+app.use('/api/nba', nbaRouter);                     // ESPN NBA live & full-time scores + boxscores + standings
 app.use('/api/mb-highlights', mbHighlightsRouter);  // MovieBox TV Sports/Cricket highlight clips & direct CDN resolver
 
 async function fetchBCCI(url) {
