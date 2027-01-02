@@ -3101,7 +3101,7 @@ const imdbIdCache = new Map();    // `${kind}:${tmdbId}` → imdb id | null
 const IMDB_VIDEO_QUERY = `query($id:ID!){
   title(id:$id){
     titleText{ text }
-    primaryVideos(first:10){ edges{ node{
+    primaryVideos(first:20){ edges{ node{
       id
       name{ value }
       contentType{ displayName{ value } }
@@ -3111,6 +3111,43 @@ const IMDB_VIDEO_QUERY = `query($id:ID!){
     } } }
   }
 }`;
+
+const IMDB_VIDEO_LANG_PATTERNS = [
+  ['hi', /\b(?:hindi|hin)\b/i],
+  ['ta', /\b(?:tamil|tam)\b/i],
+  ['te', /\b(?:telugu|tel)\b/i],
+  ['ml', /\b(?:malayalam|mal)\b/i],
+  ['kn', /\b(?:kannada|kan)\b/i],
+  ['bn', /\b(?:bengali|bangla|ben)\b/i],
+  ['mr', /\b(?:marathi|mar)\b/i],
+  ['pa', /\b(?:punjabi|pan)\b/i],
+  ['gu', /\b(?:gujarati|guj)\b/i],
+  ['ur', /\b(?:urdu|urd)\b/i],
+  ['or', /\b(?:odia|oriya|ori)\b/i],
+  ['en', /\b(?:english|eng)\b/i],
+  ['es', /\b(?:spanish|español)\b/i],
+  ['fr', /\b(?:french|français)\b/i],
+  ['de', /\b(?:german|deutsch)\b/i],
+  ['it', /\b(?:italian|italiano)\b/i],
+  ['pt', /\b(?:portuguese|português)\b/i],
+  ['ja', /\b(?:japanese|jpn)\b/i],
+  ['ko', /\b(?:korean|kor)\b/i],
+  ['zh', /\b(?:chinese|mandarin)\b/i],
+  ['ar', /\b(?:arabic|ara)\b/i],
+  ['ru', /\b(?:russian|rus)\b/i],
+  ['tr', /\b(?:turkish)\b/i],
+  ['th', /\b(?:thai)\b/i],
+  ['id', /\b(?:indonesian)\b/i],
+  ['vi', /\b(?:vietnamese)\b/i],
+];
+
+function detectImdbVideoLang(videoName = '') {
+  const s = String(videoName || '');
+  for (const [code, re] of IMDB_VIDEO_LANG_PATTERNS) {
+    if (re.test(s)) return code;
+  }
+  return null;
+}
 
 /* Prefer 720p: 1080p trailers run 100 MB+ and this only ever plays muted in a
    hero tile. HLS is skipped so the <video> needs no player library.
@@ -3135,9 +3172,60 @@ async function tmdbImdbId(tmdbId, kind) {
   return id;
 }
 
+function formatImdbTrailerResponse(entry, { imdbId, wantLang = '', origLang = '', cached = false }) {
+  const items = Array.isArray(entry?.items) ? entry.items : [];
+  const tagged = items.map((it) => {
+    const effectiveLang = it.lang || (it.isOv && origLang ? origLang : null);
+    return {
+      ...it,
+      lang: effectiveLang,
+      original: Boolean(effectiveLang && origLang && effectiveLang === origLang),
+    };
+  });
+
+  // Deduplicate tagged trailers by language (prefer Trailer contentType & Official)
+  const byLang = new Map();
+  for (const it of tagged) {
+    if (!it.lang) continue;
+    const prev = byLang.get(it.lang);
+    if (!prev || (!prev.isOfficialTrailer && it.isOfficialTrailer)) {
+      byLang.set(it.lang, {
+        lang: it.lang,
+        url: it.url,
+        videoName: it.videoName,
+        videoId: it.videoId,
+        definition: it.definition,
+        original: it.original,
+      });
+    }
+  }
+  const trailers = Array.from(byLang.values());
+  const exactMatch = wantLang ? tagged.find((it) => it.lang === wantLang) : null;
+  const picked = exactMatch || tagged[entry.defaultIdx] || tagged[0];
+
+  return {
+    success: true,
+    url: picked.url,
+    name: entry.name,
+    videoName: picked.videoName,
+    videoId: picked.videoId,
+    videoLang: picked.lang || null,
+    matchedLang: wantLang ? Boolean(exactMatch) : true,
+    definition: picked.definition,
+    thumbnail: picked.thumbnail,
+    runtime: picked.runtime,
+    expiresAt: entry.expiresAt,
+    trailers,
+    imdbId,
+    ...(cached ? { cached: true } : {}),
+  };
+}
+
 app.get('/api/imdb/trailer', async (req, res) => {
   let imdbId = String(req.query.imdbId || '').trim();
   const want = String(req.query.title || '').trim().toLowerCase();
+  const wantLang = String(req.query.lang || '').trim().toLowerCase();
+  const origLang = String(req.query.origLang || '').trim().toLowerCase();
   const light = String(req.query.def || '') === '480';
   const rank = light ? IMDB_DEF_RANK_LIGHT : IMDB_DEF_RANK;
 
@@ -3170,7 +3258,7 @@ app.get('/api/imdb/trailer', async (req, res) => {
     if (mismatched(cached.name)) {
       return res.status(409).json({ success: false, error: `${imdbId} is "${cached.name}", expected "${req.query.title}"` });
     }
-    return res.json({ success: true, ...cached, imdbId, cached: true });
+    return res.json(formatImdbTrailerResponse(cached, { imdbId, wantLang, origLang, cached: true }));
   }
 
   try {
@@ -3196,35 +3284,53 @@ app.get('/api/imdb/trailer', async (req, res) => {
     }
 
     // primaryVideos mixes trailers with interviews and clips — keep trailers
-    // (and teasers), and prefer one that actually says "official".
+    // (and teasers), plus Clips whose name explicitly indicates a language trailer.
     const vids = (title.primaryVideos?.edges || []).map((e) => e.node).filter(Boolean);
-    const trailers = vids.filter((v) => /trailer|teaser/i.test(v.contentType?.displayName?.value || ''));
-    const pool = trailers.length ? trailers : [];
-    const node = pool.find((v) => /official/i.test(v.name?.value || '')) || pool[0];
+    const items = [];
+    for (const v of vids) {
+      const ctype = v.contentType?.displayName?.value || '';
+      const vName = v.name?.value || '';
+      const isNativeTrailer = /trailer|teaser/i.test(ctype);
+      const isLabeledTrailerClip = /clip/i.test(ctype) && /\b(trailer|teaser)\b/i.test(vName) && !/\b(reaction|making|interview|review|featurette)\b/i.test(vName);
+      if (!isNativeTrailer && !isLabeledTrailerClip) continue;
+      const pick = (v.playbackURLs || [])
+        .filter((p) => p.videoMimeType === 'MP4' && p.url)
+        .sort((a, b) => (rank[a.videoDefinition] ?? 9) - (rank[b.videoDefinition] ?? 9))[0];
+      if (!pick) continue;
+      items.push({
+        url: pick.url,
+        videoName: vName,
+        videoId: v.id,
+        lang: detectImdbVideoLang(vName),
+        isOv: /\[OV\]/i.test(vName),
+        isOfficialTrailer: isNativeTrailer && /official/i.test(vName),
+        isNativeTrailer,
+        definition: pick.videoDefinition,
+        thumbnail: v.thumbnail?.url || null,
+        runtime: v.runtime?.value || null,
+      });
+    }
 
-    const pick = (node?.playbackURLs || [])
-      .filter((p) => p.videoMimeType === 'MP4' && p.url)
-      .sort((a, b) => (rank[a.videoDefinition] ?? 9) - (rank[b.videoDefinition] ?? 9))[0];
-
-    if (!pick) {
+    if (!items.length) {
       imdbMissCache.add(imdbId);
       return res.json({ success: false, reason: 'no-imdb-trailer' });
     }
 
-    console.log(`🎬 IMDb trailer ${imdbId} → "${name}" (${node.name?.value || 'trailer'}, ${pick.videoDefinition})`);
-    const exp = Number((pick.url.match(/[?&]Expires=(\d+)/) || [])[1] || 0);
-    const payload = {
-      url: pick.url,
+    // Default pick prefers native Trailer (official first) over Clip-labeled dubbed trailers
+    let defaultIdx = items.findIndex((it) => it.isOfficialTrailer);
+    if (defaultIdx < 0) defaultIdx = items.findIndex((it) => it.isNativeTrailer);
+    if (defaultIdx < 0) defaultIdx = 0;
+
+    const firstExp = Number((items[defaultIdx].url.match(/[?&]Expires=(\d+)/) || [])[1] || 0);
+    const entry = {
       name,
-      videoName: node.name?.value || '',
-      videoId: node.id,
-      definition: pick.videoDefinition,
-      thumbnail: node.thumbnail?.url || null,
-      runtime: node.runtime?.value || null,
-      expiresAt: exp ? exp * 1000 : null,
+      items,
+      defaultIdx,
+      expiresAt: firstExp ? firstExp * 1000 : null,
     };
-    if (payload.expiresAt) imdbGqlCache.set(cacheKey, payload);
-    res.json({ success: true, ...payload, imdbId });
+    console.log(`🎬 IMDb trailer ${imdbId} → "${name}" (${items[defaultIdx].videoName || 'trailer'}, ${items[defaultIdx].definition}, ${items.length} assets)`);
+    if (entry.expiresAt) imdbGqlCache.set(cacheKey, entry);
+    res.json(formatImdbTrailerResponse(entry, { imdbId, wantLang, origLang, cached: false }));
   } catch (e) {
     res.status(502).json({ success: false, error: e.message });
   }
