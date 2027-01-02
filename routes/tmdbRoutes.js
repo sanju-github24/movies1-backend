@@ -2,6 +2,7 @@ import { Router } from 'express';
 import axios from 'axios';
 import * as fs from 'fs/promises'; 
 import { URL } from 'url';
+import { fetchTrailerDbTrailers, mergeMultiLangTrailers } from '../utils/trailerDb.js';
 
 const router = Router();
 
@@ -14,48 +15,6 @@ const LOGO_BASE_URL = "https://image.tmdb.org/t/p/w300";
    here are in: many Indian films have a logo only in their own script. */
 const IMAGE_LANGS = 'en,null,hi,kn,ta,te,ml,bn,mr,pa,gu';
 const VIDEO_LANGS = 'en,hi,kn,ta,te,ml,bn,mr,pa,gu,or,as,ur,ja,ko,es,fr,de,it,pt,ru,ar,zh,tr,th,id,vi,pl,nl,sv,da,no,fi,fa,uk,he,el,null';
-
-function _scoreTrailerVideo(v) {
-  let score = 0;
-  if (v.type === 'Trailer') score += 100;
-  else if (v.type === 'Teaser') score += 20;
-  if (v.official) score += 50;
-  const name = String(v.name || '');
-  if (!/\b(fan|reaction|promo|tv\s*spot|glimpse|motion\s*poster|interview|making)\b/i.test(name)) score += 30;
-  if (/\bofficial\b/i.test(name)) score += 10;
-  return score;
-}
-
-function _collectTrailers(videos = [], originalLanguage = '') {
-  const orig = String(originalLanguage || '').toLowerCase().trim();
-  const bestByLang = new Map();
-  for (const v of videos) {
-    if (!v || v.site !== 'YouTube' || !v.key) continue;
-    if (v.type !== 'Trailer' && v.type !== 'Teaser') continue;
-    const lang = String(v.iso_639_1 || orig || 'en').toLowerCase().trim();
-    const score = _scoreTrailerVideo(v);
-    const prev = bestByLang.get(lang);
-    if (!prev || score > prev._score) {
-      bestByLang.set(lang, {
-        lang,
-        name: v.name || '',
-        type: v.type,
-        official: Boolean(v.official),
-        original: Boolean(orig && lang === orig),
-        site: 'YouTube',
-        key: v.key,
-        _score: score,
-      });
-    }
-  }
-  return Array.from(bestByLang.values())
-    .sort((a, b) => {
-      if (a.original !== b.original) return a.original ? -1 : 1;
-      if ((a.lang === 'en') !== (b.lang === 'en')) return a.lang === 'en' ? -1 : 1;
-      return b._score - a._score;
-    })
-    .map(({ _score, ...rest }) => rest);
-}
 const YOUTUBE_WATCH_BASE = "https://www.youtube.com/watch?v=";
 const DATA_FILE_PATH = './data/data/all_south_indian_movies.json'; 
 const CASTHQ_API_BASE = 'https://casthq.to/api'; 
@@ -402,9 +361,16 @@ router.get('/tmdb-details', async (req, res) => {
     real_theatrical_date = details.release_date || details.first_air_date;
   }
 
-  // ── Trailer ──
+  // ── Trailer (TMDB + TrailerDB merged by language, trailers only) ──
+  const detailImdbId = details.external_ids?.imdb_id || details.imdb_id || null;
   const videos = details.videos?.results || [];
-  const trailers = _collectTrailers(videos, details.original_language);
+  const trailerDbItems = await fetchTrailerDbTrailers({
+    mediaType: media_type,
+    tmdbId: details.id,
+    imdbId: detailImdbId,
+    originalLanguage: details.original_language,
+  });
+  const trailers = mergeMultiLangTrailers(videos, trailerDbItems, details.original_language);
   const trailer = trailers[0]
                || videos.find(v => v.site === 'YouTube' && v.type === 'Trailer')
                || videos.find(v => v.site === 'YouTube' && v.type === 'Teaser');
