@@ -1,21 +1,5 @@
 import { normTitle } from './providerCache.js';
-
-const LANG_TAG_MAP = {
-  hi: 'Hindi', hin: 'Hindi', hindi: 'Hindi',
-  ta: 'Tamil', tam: 'Tamil', tamil: 'Tamil',
-  te: 'Telugu', tel: 'Telugu', telugu: 'Telugu',
-  ml: 'Malayalam', mal: 'Malayalam', malayalam: 'Malayalam',
-  kn: 'Kannada', kan: 'Kannada', kannada: 'Kannada',
-  en: 'English', eng: 'English', english: 'English',
-  bn: 'Bengali', ben: 'Bengali', bengali: 'Bengali',
-  mr: 'Marathi', mar: 'Marathi', marathi: 'Marathi',
-  pa: 'Punjabi', pun: 'Punjabi', punjabi: 'Punjabi',
-  gu: 'Gujarati', guj: 'Gujarati', gujarati: 'Gujarati',
-  ko: 'Korean', kor: 'Korean', korean: 'Korean',
-  ja: 'Japanese', jpn: 'Japanese', japanese: 'Japanese',
-  es: 'Spanish', spa: 'Spanish', spanish: 'Spanish',
-  fr: 'French', fre: 'French', french: 'French',
-};
+import { LANG_TAG_MAP, isSubtitledVersion } from './moviboxLanguages.js';
 
 const PRINT_RE = /\b(cam|camrip|hdcam|predvd|dvdscr|hdts|telesync)\b/i;
 
@@ -43,9 +27,9 @@ export function cleanMovieboxTitle(rawTitle = '', type = 'movie') {
       if (!langs.includes(lang)) langs.push(lang);
       continue;
     }
-    const baseLang = low.replace(/\s+dub(?:bed)?$/i, '').trim();
+    const baseLang = low.replace(/\s+(?:dub(?:bed)?|sub(?:title[ds]?|bed|s)?)$/i, '').trim();
     if (LANG_TAG_MAP[baseLang]) {
-      const lang = LANG_TAG_MAP[baseLang];
+      const lang = isSubtitledVersion(inner) ? `${LANG_TAG_MAP[baseLang]} Sub` : LANG_TAG_MAP[baseLang];
       if (!langs.includes(lang)) langs.push(lang);
       continue;
     }
@@ -82,17 +66,21 @@ export function extractMovieboxDubLangs(dubs = [], extraLangs = []) {
   const push = (raw) => {
     const s = String(raw || '').trim();
     if (!s || /^(?:original(?:\s+audio)?|n\/a|unknown|none|null|-)$/i.test(s)) return;
-    const low = s.toLowerCase().replace(/\s+dub(?:bed)?$/i, '').trim();
-    const mapped = LANG_TAG_MAP[low] || (s.length > 2 ? s[0].toUpperCase() + s.slice(1) : '');
+    const isSub = isSubtitledVersion(s);
+    const low = s.toLowerCase().replace(/\s*(?:dub(?:bed)?|sub(?:title[ds]?|bed|s)?)$/i, '').trim();
+    const mappedBase = LANG_TAG_MAP[low] || (s.length > 2 ? s[0].toUpperCase() + s.slice(1) : '');
+    const mapped = mappedBase ? (isSub && !/\bsub\b/i.test(mappedBase) ? `${mappedBase} Sub` : mappedBase) : '';
     if (mapped && !out.includes(mapped)) out.push(mapped);
   };
 
   for (const d of Array.isArray(dubs) ? dubs : []) {
+    const rawName = String(d?.lanName || d?.language || '').trim();
     const code = String(d?.code || d?.lanCode || '').toLowerCase().trim();
-    if (code && LANG_TAG_MAP[code]) {
+    if (rawName && !/^(?:original(?:\s+audio)?|n\/a|unknown|none|null|-)$/i.test(rawName)) {
+      push(rawName);
+    } else if (code && LANG_TAG_MAP[code]) {
       push(LANG_TAG_MAP[code]);
     }
-    push(d?.lanName || d?.language || '');
   }
   for (const l of Array.isArray(extraLangs) ? extraLangs : []) push(l);
   return out;

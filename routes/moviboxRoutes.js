@@ -45,6 +45,7 @@ import {
   slugifyMovieboxTitle,
   yearOfDate,
 } from '../utils/moviboxCatalog.js';
+import { LANG_ISO1, mergeSubtitleTracks, normalizeMbLangCode } from '../utils/moviboxLanguages.js';
 
 const router = express.Router();
 
@@ -176,12 +177,15 @@ async function streamsFor(dub, se, ep, skipShort = false) {
       : ((await mb(`/subject/caption?format=MP4&id=${d.streams?.[0]?.id || d.dash?.[0]?.id || ''}&subjectId=${dub.subjectId}&detail_path=${dub.detailPath}`, { referer: watchPage }).catch(() => null))?.captions || []);
     subtitles = rawCaps
       .filter((c) => c?.url && /^https?:\/\//i.test(String(c.url)))
-      .map((c) => ({
-        id: String(c.id || ''),
-        lang: String(c.lan || c.lang || '').toLowerCase() === 'in_id' ? 'id' : String(c.lan || c.lang || '').toLowerCase(),
-        name: String(c.lanName || c.lan || 'Subtitle').trim(),
-        url: `/api/mbhls/sub?url=${encodeURIComponent(String(c.url).trim())}`,
-      }));
+      .map((c) => {
+        const normLang = normalizeMbLangCode(c.lan || c.lang || '') || 'und';
+        return {
+          id: String(c.id || ''),
+          lang: normLang,
+          name: String(c.lanName || LANG_ISO1[normLang] || c.lan || 'Subtitle').trim(),
+          url: `/api/mbhls/sub?url=${encodeURIComponent(String(c.url).trim())}`,
+        };
+      });
   } catch { /* ignore caption failure */ }
   return {
     available: !!d.hasResource,
@@ -811,7 +815,7 @@ router.get('/', async (req, res) => {
       reportMappingSuccess({ tmdbId: tmdb, title: rawTitle || resolved.title, year: resolved.year, type: resolved.type, provider: 'moviebox' }).catch(() => {});
     }
 
-    const topSubs = languages.find((l) => Array.isArray(l.subtitles) && l.subtitles.length)?.subtitles || [];
+    const topSubs = mergeSubtitleTracks(languages.map((l) => l.subtitles));
     const value = {
       title: resolved.title || rawTitle, year: resolved.year, type: resolved.type,
       se: se || undefined, ep: ep || undefined, cached: !!resolved.cached,

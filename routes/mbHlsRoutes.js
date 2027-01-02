@@ -40,6 +40,16 @@ import {
 } from '../utils/providerCache.js';
 import { domainOf } from '../utils/siteDomains.js';
 import { fetchAsVtt, sendVttResponse, isAllowedSubtitleUrl } from '../utils/subtitleVtt.js';
+import {
+    LANG_ISO1,
+    LANG_ISO2,
+    code2For,
+    code3For,
+    isSubtitledVersion,
+    mergeSubtitleTracks,
+    normalizeMbLangCode,
+    normalizeVersionLabel,
+} from '../utils/moviboxLanguages.js';
 import { TMDB_API_KEY } from './tmdbRoutes.js';
 
 const router = express.Router();
@@ -176,11 +186,7 @@ function mbH5Origins() {
 }
 
 function normalizeCaptionLang(code = '') {
-    const low = String(code || '').toLowerCase().trim();
-    if (!low) return 'und';
-    if (low === 'in_id') return 'id';
-    if (low === 'fil') return 'tl';
-    return low;
+    return normalizeMbLangCode(code) || 'und';
 }
 
 export async function fetchMovieboxCaptions({ subjectId, detailPath = '', streamId = '', se = '', ep = '' }) {
@@ -271,7 +277,7 @@ export async function fetchMovieboxCaptions({ subjectId, detailPath = '', stream
         for (const c of caps || []) {
             if (!c?.url || !/^https?:\/\//i.test(String(c.url))) continue;
             const lang = normalizeCaptionLang(c.lan || c.lang || '');
-            const name = String(c.lanName || LANG[lang] || ISO1[lang] || lang.toUpperCase() || 'Subtitle').trim();
+            const name = String(c.lanName || LANG_ISO2[lang] || LANG_ISO1[lang] || lang.toUpperCase() || 'Subtitle').trim();
             const k = `${lang}|${name.toLowerCase()}`;
             if (seen.has(k)) continue;
             seen.add(k);
@@ -346,22 +352,7 @@ function parseMpd(xml) {
     return { total: finalTotal, video: reps.filter((r) => r.type === 'video').sort((a, b) => b.height - a.height), audio: reps.filter((r) => r.type === 'audio') };
 }
 
-// ── Titles → streams ───────────────────────────────────────────────────
-const LANG = { hin: 'Hindi', tam: 'Tamil', tel: 'Telugu', kan: 'Kannada', mal: 'Malayalam', eng: 'English', ben: 'Bengali',
-    mar: 'Marathi', pan: 'Punjabi', guj: 'Gujarati', urd: 'Urdu', jpn: 'Japanese', kor: 'Korean', chi: 'Chinese', zho: 'Chinese',
-    spa: 'Spanish', fre: 'French', fra: 'French', rus: 'Russian', ara: 'Arabic', ind: 'Indonesian', tha: 'Thai' };
-/* The original's language is TMDB's, not the tag on MoviBox's audio: the
-   Tamil film "29" has its original track tagged English, which listed the
-   Tamil audio as "English" and Tamil again from the dub. */
-const ISO1 = { ta: 'Tamil', te: 'Telugu', hi: 'Hindi', ml: 'Malayalam', kn: 'Kannada', en: 'English', bn: 'Bengali', mr: 'Marathi',
-    pa: 'Punjabi', gu: 'Gujarati', ur: 'Urdu', ja: 'Japanese', ko: 'Korean', zh: 'Chinese', cn: 'Chinese', es: 'Spanish',
-    fr: 'French', ru: 'Russian', ar: 'Arabic', id: 'Indonesian', th: 'Thai', de: 'German', it: 'Italian', pt: 'Portuguese', tr: 'Turkish' };
-const CODE_OF = Object.fromEntries(Object.entries(LANG).map(([c, n]) => [n, c]));
-const nameFrom = (version, mpdLang, origName = '') => {
-    const own = String(version.language || '').replace(/\s*dub$/i, '').trim();
-    if (own && !/^original/i.test(own)) return own;
-    return origName || LANG[mpdLang] || (mpdLang && mpdLang !== 'und' ? mpdLang : 'Original');
-};
+const nameFrom = (version, mpdLang, origName = '') => normalizeVersionLabel(version, mpdLang, origName);
 const origLang = new Map();   // "movie:123" → "Tamil" | ''
 async function tmdbOriginal(type, tmdb) {
     if (!tmdb) return '';
@@ -370,7 +361,7 @@ async function tmdbOriginal(type, tmdb) {
     let name = '';
     try {
         const r = await fetch(`https://api.themoviedb.org/3/${type}/${tmdb}?api_key=${TMDB_API_KEY}`, { signal: AbortSignal.timeout(10000) });
-        if (r.ok) name = ISO1[(await r.json()).original_language] || '';
+        if (r.ok) name = LANG_ISO1[(await r.json()).original_language] || '';
     } catch { /* the tag on the audio, then */ }
     origLang.set(k, name);
     if (origLang.size > 5000) origLang.delete(origLang.keys().next().value);
@@ -503,21 +494,38 @@ async function mapLimit(list, n, fn) {
 async function buildTitle({ tmdb, title, year, type, se, ep, skipShort = false, forceRefresh = false }) {
     const [dubs, origName] = await Promise.all([findVersions({ tmdb, title, year, type, forceRefresh }), tmdbOriginal(type, tmdb)]);
     if (!dubs) return { streams: [], mp4: [], cached: false };
-    // A subtitled copy ("Arabic sub") has the original's audio: nothing to add.
-    const versions = dubs.versions.filter((v) => !/\bsub\b/i.test(v.language));
-    const mp4 = [];   // { name, code, resolution, url } — every version's, the player picks
-    let capTarget = null;
+    // Allow every MoviBox version — audio dubs and subtitled copies alike.
+    const versions = Array.isArray(dubs.versions) ? dubs.versions : [];
+    const mp4 = [];   // { name, code, resolution, url, isSub } — every version's, the player picks
+    const capTargets = [];
+    const seenCapSubject = new Set();
+    const addCapTarget = (target) => {
+        if (!target?.subjectId || seenCapSubject.has(target.subjectId)) return;
+        seenCapSubject.add(target.subjectId);
+        capTargets.push(target);
+    };
     const read = await mapLimit(versions, 3, async (v) => {
         const f = await signedFolder(v.subjectId, se, ep, forceRefresh);
         if (!f) return null;
-        if (!capTarget && (f.streamId || v.detailPath)) {
-            capTarget = { subjectId: v.subjectId, detailPath: v.detailPath || '', streamId: f.streamId || '', original: !!v.original };
-        } else if (v.original && (f.streamId || v.detailPath)) {
-            capTarget = { subjectId: v.subjectId, detailPath: v.detailPath || '', streamId: f.streamId || '', original: true };
-        }
+        const subCopy = isSubtitledVersion(v.language);
+        addCapTarget({
+            subjectId: v.subjectId,
+            detailPath: v.detailPath || '',
+            streamId: f.streamId || '',
+            original: !!v.original,
+            isSub: subCopy,
+        });
         for (const x of f.mp4 || []) {
             if (skipShort && (x.isNotice || (x.duration && x.duration < 30) || (x.size && x.size < 10 * 1024 * 1024))) continue;
-            mp4.push({ subjectId: v.subjectId, name: nameFrom(v, '', origName), code: v.code || '', resolution: x.resolution, url: x.url, original: v.original });
+            mp4.push({
+                subjectId: v.subjectId,
+                name: nameFrom(v, '', origName),
+                code: code2For(v.code || nameFrom(v, '', origName)) || v.code || '',
+                resolution: x.resolution,
+                url: x.url,
+                original: v.original,
+                isSub: subCopy,
+            });
         }
         if (!f.mpd || (skipShort && f.mpdIsNotice)) return null;
         const r = await fetch(`${f.mpd}?${f.q}`, { signal: AbortSignal.timeout(20000) });
@@ -525,16 +533,33 @@ async function buildTitle({ tmdb, title, year, type, se, ep, skipShort = false, 
         const mpd = parseMpd(await r.text());
         if (!mpd.video.length || !mpd.audio.length || (skipShort && mpd.total > 0 && mpd.total < 30)) return null;
         const name = nameFrom(v, mpd.audio[0].lang, origName);
-        return { v, f, mpd, name, code: CODE_OF[name] || mpd.audio[0].lang || v.code || 'und' };
+        return { v, f, mpd, name, isSub: subCopy, code: code3For(name) || mpd.audio[0].lang || v.code || 'und' };
     });
     const ok = read.filter(Boolean);
-    const captions = capTarget
-        ? await fetchMovieboxCaptions({ subjectId: capTarget.subjectId, detailPath: capTarget.detailPath, streamId: capTarget.streamId, se, ep })
-        : (versions[0]?.subjectId ? await fetchMovieboxCaptions({ subjectId: versions[0].subjectId, detailPath: versions[0].detailPath || '', se, ep }) : []);
-    // Same cut, same stream. The original leads its group; else the best video.
+    for (const v of versions) {
+        addCapTarget({
+            subjectId: v.subjectId,
+            detailPath: v.detailPath || '',
+            streamId: '',
+            original: !!v.original,
+            isSub: isSubtitledVersion(v.language),
+        });
+    }
+    const prioritizedCapTargets = [...capTargets]
+        .sort((a, b) => Number(b.original) - Number(a.original) || Number(b.isSub) - Number(a.isSub))
+        .slice(0, 6);
+    const captionLists = await mapLimit(prioritizedCapTargets, 3, (t) =>
+        fetchMovieboxCaptions({ subjectId: t.subjectId, detailPath: t.detailPath, streamId: t.streamId, se, ep })
+    );
+    const captions = mergeSubtitleTracks(captionLists.filter(Array.isArray));
+    // Bundle matching-cut audio dubs into multi-audio masters; keep subtitled video copies distinct.
     const groups = [];
     for (const m of ok.sort((a, b) => Number(b.v.original) - Number(a.v.original) || b.mpd.video[0].height - a.mpd.video[0].height)) {
-        const g = groups.find((x) => Math.abs(x[0].mpd.total - m.mpd.total) <= SAME_CUT);
+        if (m.isSub) {
+            groups.push([m]);
+            continue;
+        }
+        const g = groups.find((x) => !x[0].isSub && Math.abs(x[0].mpd.total - m.mpd.total) <= SAME_CUT);
         if (g) { if (!g.some((x) => x.name === m.name)) g.push(m); } else groups.push([m]);
     }
     const out = groups.map((g) => {
@@ -625,8 +650,6 @@ const live = (key, res) => {
     if (!s || Date.now() > s.expMs - 120e3) { res.status(410).send('Open the title again'); return null; }
     return s;
 };
-const iso2 = { hin: 'hi', tam: 'ta', tel: 'te', kan: 'kn', mal: 'ml', eng: 'en', ben: 'bn', mar: 'mr', pan: 'pa', guj: 'gu', urd: 'ur' };
-
 const MB_SUB_HOST_RE = /(?:^|\.)(?:hakunaymatata\.com|aoneroom\.com|movibox\.net|moviebox\.ph)$/i;
 
 router.get('/sub', async (req, res) => {
@@ -650,12 +673,12 @@ router.get('/:key/master.m3u8', (req, res) => {
     const lines = ['#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-INDEPENDENT-SEGMENTS'];
     s.members.forEach((m, i) => {
         const a = m.mpd.audio[0];
-        lines.push(`#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="${m.name.replace(/"/g, '')}",LANGUAGE="${iso2[m.code] || m.code}",`
+        lines.push(`#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="${m.name.replace(/"/g, '')}",LANGUAGE="${code2For(m.code)}",`
             + `DEFAULT=${i === 0 ? 'YES' : 'NO'},AUTOSELECT=YES,CHANNELS="${a.channels || 2}",URI="a/${i}.m3u8"`);
     });
     subs.forEach((sub, i) => {
         const cleanName = String(sub.name || sub.lang || `Subtitle ${i + 1}`).replace(/"/g, '');
-        const subLang = iso2[sub.lang] || sub.lang || 'en';
+        const subLang = code2For(sub.lang) || 'en';
         const isDef = sub.lang === 'en' ? 'YES' : 'NO';
         lines.push(`#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="${cleanName}",LANGUAGE="${subLang}",DEFAULT=${isDef},AUTOSELECT=YES,FORCED=NO,URI="sub/${i}.m3u8"`);
     });

@@ -7,6 +7,13 @@ import {
   mergeMovieboxDubLists,
   extractMovieboxDubLangs,
 } from '../utils/moviboxCatalog.js';
+import {
+  isSubtitledVersion,
+  normalizeVersionLabel,
+  mergeSubtitleTracks,
+  code2For,
+  code3For,
+} from '../utils/moviboxLanguages.js';
 
 test('cleanMovieboxTitle strips language, CAM, and TV season tags while preserving hints', () => {
   const cam = cleanMovieboxTitle('Tum Rahe Na Tum [Hindi][CAM]', 'movie');
@@ -74,4 +81,30 @@ test('mergeMovieboxDubLists detects newly uploaded dub languages incrementally',
   assert.deepEqual(merged.nextLangs, ['Telugu', 'Hindi', 'Tamil']);
   assert.deepEqual(merged.addedLangs, ['Hindi', 'Tamil']);
   assert.deepEqual(extractMovieboxDubLangs(next), ['Telugu', 'Hindi', 'Tamil']);
+});
+
+test('moviboxLanguages allows all international dubs and subtitled versions and merges subtitles across dubs', () => {
+  assert.equal(isSubtitledVersion('Arabic sub'), true);
+  assert.equal(isSubtitledVersion('Tagalog dub'), false);
+  assert.equal(normalizeVersionLabel({ language: 'Arabic sub', code: 'ar' }), 'Arabic Sub');
+  assert.equal(normalizeVersionLabel({ language: 'Indonesian dub', code: 'in_id' }), 'Indonesian');
+  assert.equal(normalizeVersionLabel({ language: 'Tagalog dub', code: 'fil' }), 'Tagalog');
+  assert.equal(normalizeVersionLabel({ language: 'Original', code: 'ko' }, 'kor', 'Korean'), 'Korean');
+  assert.equal(code2For('Arabic Sub'), 'ar');
+  assert.equal(code3For('Indonesian'), 'ind');
+
+  const merged = mergeSubtitleTracks([
+    [{ id: '1', lan: 'ar', lanName: 'Arabic', url: 'https://cdn.example.com/ar.srt' }],
+    [{ id: '2', lan: 'in_id', lanName: 'Indonesian', url: 'https://cdn.example.com/id.srt' },
+     { id: '3', lan: 'en', lanName: 'English', url: 'https://cdn.example.com/en.srt' }],
+  ]);
+  assert.deepEqual(merged.map((s) => `${s.lang}:${s.name}`), ['en:English', 'ar:Arabic', 'id:Indonesian']);
+
+  const mixed = extractMovieboxDubLangs([
+    { language: 'Hindi dub', code: 'hi' },
+    { language: 'Arabic sub', code: 'ar' },
+    { language: 'Tagalog dub', code: 'tl' },
+    { language: 'Indonesian dub', code: 'in_id' },
+  ]);
+  assert.deepEqual(mixed, ['Hindi', 'Arabic Sub', 'Tagalog', 'Indonesian']);
 });
