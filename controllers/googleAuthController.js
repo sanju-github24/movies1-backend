@@ -64,6 +64,11 @@ function cleanupExpired(map) {
 }
 
 function safeUserDto(user) {
+  const adminList = String(process.env.ADMIN_EMAILS || 'sanjusanjay0444@gmail.com')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  const emailLower = String(user.email || '').trim().toLowerCase();
   return {
     _id: user._id,
     name: user.name,
@@ -73,6 +78,7 @@ function safeUserDto(user) {
     hasGoogle: Boolean(user.googleId),
     hasPassword: Boolean(user.password && user.password.length > 0),
     isAccountVerified: Boolean(user.isAccountVerified),
+    isAdmin: adminList.includes(emailLower),
   };
 }
 
